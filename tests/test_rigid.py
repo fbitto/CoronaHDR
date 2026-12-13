@@ -123,7 +123,12 @@ def test_longest_full_export_preserves_masks_and_float32(tmp_path):
     spec=importlib.util.spec_from_file_location('verify',root/'scripts/verify_disk_output.py');verify=importlib.util.module_from_spec(spec);spec.loader.exec_module(verify)
     checks=verify.verify(destination)
     assert checks['fits_tiff_float32_identical'] and report['hdr_method']=='longest_valid_soft'
-    assert (destination/'lunar.fits').is_symlink()
+    import os
+    if os.name == 'nt':
+        assert not (destination/'lunar.fits').samefile(source/'lunar.fits')
+        assert (destination/'lunar.fits').read_bytes() == (source/'lunar.fits').read_bytes()
+    else:
+        assert (destination/'lunar.fits').is_symlink()
     with pytest.raises(FileExistsError):export_longest(source,destination)
 
 

@@ -126,7 +126,7 @@ def prepare_recipe(recipe, base):
     return frames, masters
 
 
-def run_manifest(manifest_path, output):
+def run_manifest(manifest_path, output, *, prepare_only=False):
     manifest_path, output = Path(manifest_path), Path(output)
     recipe = json.loads(manifest_path.read_text())
     if recipe.get('method', 'weighted') != 'weighted':
@@ -136,9 +136,11 @@ def run_manifest(manifest_path, output):
     mode = recipe.get('processing', {}).get('mode', 'memory')
     if mode not in ('memory', 'disk'):
         raise ValueError('processing.mode must be memory or disk')
+    if prepare_only and mode != 'disk':
+        raise ValueError('Registration-only preparation requires disk processing')
     if mode == 'disk':
         from .streaming import run_disk_manifest
-        return run_disk_manifest(recipe, manifest_path.parent, output)
+        return run_disk_manifest(recipe, manifest_path.parent, output, prepare_only=prepare_only)
     if recipe.get('processing', {}).get('canvas', 'reference') != 'reference':
         raise ValueError('Union canvas requires processing.mode=disk')
     frames, calibration_masters = prepare_recipe(recipe, manifest_path.parent)

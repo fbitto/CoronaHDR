@@ -1,5 +1,6 @@
 """Full-field longest-exposure comparison sharing immutable geometry diagnostics."""
-import json,os,shutil,resource
+import json,os,shutil
+from .performance import peak_memory
 from pathlib import Path
 from contextlib import ExitStack
 import numpy as np
@@ -14,6 +15,9 @@ def export_longest(previous,output):
     if output.exists():raise FileExistsError(output)
     old=json.loads((previous/'report.json').read_text());shape=tuple(old['output']['shape_yx']);origin=np.array(old['output']['origin_reference_yx'])
     n=len(old['accepted_indices']);estimated=shape[0]*shape[1]*(4*n+36)
+    if os.name == 'nt':
+        estimated += sum(p.stat().st_size for p in previous.glob('**/*.fits')
+                         if p.stem in ('coverage','lunar','saturation','low_signal','defective','unresolved_saturation'))
     if shutil.disk_usage(output.parent).free < estimated*1.2:
         raise OSError('Insufficient free space for alternate master, weights and bounded scratch')
     frames,_,_=load_cached_run(previous,old['recipe']);selected=[frames[i] for i in old['accepted_indices']]
@@ -21,7 +25,12 @@ def export_longest(previous,output):
     channels=selected[0].data.shape[2:];master=mapped(work/'master.npy',(*shape,*channels),np.float32)
     weight=mapped(work/'weight.npy',shape,np.float32);count=mapped(work/'contributions.npy',shape,np.uint8 if n<=255 else np.uint32)
     individual=[mapped(work/f'weight_{i:03d}.npy',shape,np.float32) for i in range(n)]
-    def link(source,target):target.symlink_to(os.path.relpath(source.resolve(),target.parent.resolve()))
+    def link(source, target):
+        if os.name == 'nt':
+            with source.open('rb') as src, target.open('xb') as dst:
+                shutil.copyfileobj(src, dst)
+        else:
+            target.symlink_to(os.path.relpath(source.resolve(), target.parent.resolve()))
     with ExitStack() as stack:
         raw_weights=[stack.enter_context(fits.open(previous/f'frame_{i:03d}'/'weight.fits',memmap=True))[0].data for i in range(n)]
         for start,end in bands(shape[0],old['memory']['tile_rows']):
@@ -54,8 +63,9 @@ def export_longest(previous,output):
     registration=dict(old['registration'],hdr_method='longest_valid_soft')
     report=dict(old,output=metadata,registration=registration,hdr_method='longest_valid_soft',
         recipe=dict(old['recipe'],method='longest_valid_soft'),source_product=str(previous),
-        memory=dict(old['memory'],work_directory=str(work),process_peak_rss_native_units=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss),
-        shared_diagnostics=str(previous),warnings=[*old['warnings'],'Alternative uses relative symlinks to unchanged geometry masks; keep both product directories together',
+        memory=dict(old['memory'],work_directory=str(work),process_peak_rss_native_units=peak_memory()),
+        shared_diagnostics=str(previous),warnings=[*old['warnings'],('Alternative contains independent geometry mask copies' if os.name == 'nt' else
+            'Alternative uses relative symlinks to unchanged geometry masks; keep both product directories together'),
         'Exposure preference is heuristic, not inverse variance; no sky or gain correction applied'])
     (output/'report.json').write_text(json.dumps(report,indent=2,allow_nan=False))
     (output/'registration.json').write_text(json.dumps(registration,indent=2,allow_nan=False))

@@ -2,7 +2,7 @@
 from dataclasses import dataclass, field
 import json
 from pathlib import Path
-import resource
+from .performance import integration_rows, peak_memory
 import platform
 import importlib.metadata
 import numpy as np
@@ -317,18 +317,21 @@ def accumulate_tiled(frames, shifts, origin, shape, output, work, rows, radiance
                 target = (np.lib.format.open_memmap(path, mode='r+') if path.exists()
                           else mapped(path, shape, np.float32 if key == 'weight' else np.uint8))
                 target[start:end] = array
-                target.flush()
-                del target
+                # Scratch maps are read in this process only. Avoid synchronous disk writes per band.
+                target._mmap.close()
             release_pages(frame)
         result = np.full(numerator.shape, np.nan)
         np.divide(numerator, weight[..., None] if channels else weight, out=result,
                   where=(weight > 0)[..., None] if channels else weight > 0)
         master[start:end] = result
+        if not np.isfinite(master[start:end][weight > 0]).all():
+            raise ValueError(f'Non-finite supported HDR samples in rows {start}:{end}')
         counts['support'] = weight > 0
         counts['unresolved_saturation'] = (eligible > 0) & (unsaturated == 0)
         for key in maps:
             maps[key][start:end] = weight if key == 'weight' else counts[key]
-        print(f'HDR rows {start}:{end} of {shape[0]}', flush=True)
+        method = 'Aesthetic' if radiance_correction else 'Weighted'
+        print(f'{method} HDR rows {start}:{end} of {shape[0]}', flush=True)
     for key, data in maps.items():
         dtype = 'float32' if key == 'weight' else 'uint8' if len(frames) <= 255 else 'int32'
         export_map(output/f'{key}.fits', data, dict(meaning=key, unit='1'), dtype)
@@ -420,7 +423,7 @@ def prepare_disk_inputs(recipe, base, work, rows):
     return frames, original_inputs, masters
 
 
-def run_disk_manifest(recipe, base, output):
+def run_disk_manifest(recipe, base, output, *, prepare_only=False):
     from .registration_graph import solve_translations, qualify_radiometry
     if output.exists():
         raise FileExistsError(f'Refusing to overwrite {output}')
@@ -539,28 +542,37 @@ def run_disk_manifest(recipe, base, output):
         solved, photometric_rejections, reference_checks = qualify_radiometry(auxiliaries, solved, metrics, reference, factor, attempts)
     rejected.extend(photometric_rejections)
     for item in rejected:
-        print(f'WARNING: Frame {item["index"]} rejected: {item["reason"]}', flush=True)
+        if prepare_only and item['reason'] == 'Reference-level radiometric disagreement':
+            print(f'Frame {item["index"]} failed strict radiometry; geometry retained for aesthetic review', flush=True)
+        else:
+            print(f'WARNING: Frame {item["index"]} rejected: {item["reason"]}', flush=True)
     registration = dict(reference=reference, transformations={str(i): value for i, value in metrics.items() if i in solved},
         rejected_frames=rejected, edges=attempts, auxiliary_bin=factor,
         roi_xywh=options.get('registration_roi_xywh'), master_normalization_applied=False,
         geometry_photometry=options.get('geometry_photometry', True), reference_radiometry=reference_checks,
         geometrically_registered_indices=sorted(geometrically_solved), accepted_indices=sorted(solved))
+    if prepare_only:
+        registration['photometric_candidates'] = {str(item['index']): metrics[item['index']] for item in photometric_rejections}
     (output/'registration.json').write_text(json.dumps(registration, indent=2, allow_nan=False))
     if rejected and rejection == 'error':
         raise ValueError(f'{len(rejected)} frames lack reliable registration; inspect {output}/registration.json')
     accepted = sorted(solved)
-    if len(accepted) < 2 and len(requested) > 1:
+    if len(geometrically_solved if prepare_only else accepted) < 2 and len(requested) > 1:
         raise ValueError('Fewer than two reliably registered frames; no HDR master exported')
     from .decisions import ask
-    if rejected and rejection == 'exclude':
+    if not prepare_only and rejected and rejection == 'exclude':
         ask(f'{len(rejected)} frames failed registration or radiometric checks. '
             f'Continue with {len(accepted)} accepted frames? Details are in registration.json. '
             'Cancel to stop and retain preparation files.', ['Continue with accepted frames'], 'Continue with accepted frames')
     selected = [frames[i] for i in accepted]
     shifts = [solved[i] for i in accepted]
-    if all(np.asarray(s).shape == (2,) for s in shifts) and any(np.any(s) for s in shifts):
+    canvas_shifts = shifts
+    if rigid_mode and all(np.allclose(s[:2, :2], np.eye(2), atol=1e-10) for s in shifts):
+        canvas_shifts = [s[:2, 2] for s in shifts]
+    if (not prepare_only and policy != 'intersection' and all(np.asarray(s).shape == (2,) for s in canvas_shifts)
+            and any(np.any(s) for s in canvas_shifts)):
         try:
-            _, crop_shape = output_canvas(selected, shifts, 'intersection')
+            _, crop_shape = output_canvas(selected, canvas_shifts, 'intersection')
         except ValueError:
             pass
         else:
@@ -571,17 +583,22 @@ def run_disk_manifest(recipe, base, output):
             if choice == 'Crop to shared field':
                 policy = options['canvas'] = 'intersection'
                 (output/'recipe.json').write_text(json.dumps(recipe, indent=2))
-    origin, shape = output_canvas(selected, shifts, policy)
+    origin, shape = output_canvas(selected, canvas_shifts if policy == 'intersection' else shifts, policy)
     print(f'Accepted {len(accepted)}/{len(frames)} frames; {policy} canvas {shape}, origin {origin}', flush=True)
     from .performance import stage
-    with stage('weighted integration and mask export'):
-        master = accumulate_tiled(selected, shifts, origin, shape, output, work, rows)
+    if prepare_only:
+        print('Registration complete; integration deferred until frame selection', flush=True)
+    else:
+        rows = integration_rows(shape[1], rows)
+        with stage('weighted integration and mask export'):
+            master = accumulate_tiled(selected, shifts, origin, shape, output, work, rows)
     metadata = dict(state=ref.metadata['state'], scale='relative camera response per second; no normalization',
-        missing='NaN; support=0', channel_order='RGB' if master.ndim == 3 else 'mono',
+        missing='NaN; support=0', channel_order='RGB' if ref.data.ndim == 3 else 'mono',
         canvas=policy, origin_reference_yx=list(origin), shape_yx=list(shape))
-    with stage('weighted master export'):
-        for extension in ('fits', 'tiff'):
-            write_image(output/f'master.{extension}', master, metadata)
+    if not prepare_only:
+        with stage('weighted master export'):
+            for extension in ('fits', 'tiff'):
+                write_image(output/f'master.{extension}', master, metadata)
     cal_folder = output/'calibration'
     cal_folder.mkdir()
     for role, group in masters.items():
@@ -597,8 +614,8 @@ def run_disk_manifest(recipe, base, output):
         corrections=[dict(index=i, steps=f.metadata.get('calibration_steps', ['input already prepared']),
                           demosaic=f.metadata.get('demosaic')) for i, f in enumerate(frames)],
         memory=dict(tile_rows=rows, cache_dtype='float64 prepared data and weights; original dtype detector cache',
-            process_peak_rss_native_units=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
-            rss_units='bytes on macOS; KiB on Linux', work_directory=str(work), full_rgb_ndarray_allocations=0),
+            process_peak_rss_native_units=peak_memory(),
+            rss_units='bytes on Windows and macOS; KiB on Linux', work_directory=str(work), full_rgb_ndarray_allocations=0),
         conventions=('source-to-reference homogeneous [y,x,1] matrices; ' if rigid_mode else 'source-to-reference [dy,dx]; ')+
             'output coordinate = reference coordinate - canvas origin; integer pixel centers; one geometric interpolation; no wrap',
         warnings=['Relative radiance only; no fitted diagnostic slope or offset was applied',
@@ -613,6 +630,9 @@ def run_disk_manifest(recipe, base, output):
     if options.get('cache_from') and 'prepared_overlays' in previous_report:
         report['prepared_overlays'] = previous_report['prepared_overlays']
     (output/'report.json').write_text(json.dumps(report, indent=2, allow_nan=False))
+    if not prepare_only:
+        master.flush()
+        master._mmap.close()
     cleanup_scratch(work)
     return report
 

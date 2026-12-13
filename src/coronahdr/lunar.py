@@ -40,7 +40,7 @@ def apply_margin(frames, margin, work):
         cx, cy, radius = disk
         if not np.isfinite([cx, cy, radius]).all() or radius+margin <= 0:
             raise ValueError('Invalid lunar geometry for selected margin')
-        path = work/f'lunar_margin_{i:03d}.npy'
+        path = work/f'lunar_margin_{i:03d}_{margin:+d}.npy'
         shape = frame.data.shape[:2]
         mask = np.lib.format.open_memmap(path, mode='w+', dtype=bool, shape=shape)
         demosaiced = bool(frame.metadata.get('demosaic'))

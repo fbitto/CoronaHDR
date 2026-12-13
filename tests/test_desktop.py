@@ -20,6 +20,11 @@ from coronahdr.desktop_import import ImportDialog
 @pytest.fixture(scope='session')
 def app():
     application = QApplication.instance() or QApplication([])
+    if os.name == 'nt' and application.platformName() == 'offscreen':
+        # The Windows offscreen plugin starts without a system font database.
+        from PySide6.QtGui import QFontDatabase
+        for font in ('segoeui.ttf', 'consola.ttf'):
+            QFontDatabase.addApplicationFont(str(Path(os.environ['WINDIR'])/'Fonts'/font))
     yield application
     # Dispose native widgets before Python tears down their callbacks and wrappers.
     for widget in application.topLevelWidgets():
@@ -65,7 +70,12 @@ def test_job_publication_is_exclusive_and_requires_complete_products(source, tmp
     (output/'master.tiff').unlink()
     output.rmdir()
     publish_job(path)
-    assert output.is_symlink() and output.resolve() == result
+    if os.name == 'nt':
+        assert not output.is_symlink()
+        assert not (output/'master.fits').samefile(result/'master.fits')
+        assert (output/'master.fits').read_bytes() == b'fixture'
+    else:
+        assert output.is_symlink() and output.resolve() == result
     assert json.loads(path.read_text())['status'] == 'completed'
 
 
@@ -415,11 +425,33 @@ def test_window_selection_and_process_cancellation(app, source, tmp_path):
     window.process.start(sys.executable, ['-c', 'import time; time.sleep(30)'])
     assert window.process.waitForStarted(5000)
     window.cancel_job()
-    assert window.process.waitForFinished(5000)
+    from PySide6.QtTest import QSignalSpy
+    finished = QSignalSpy(window.process.finished)
+    assert window.process.state() == QProcess.ProcessState.NotRunning or finished.wait(5000)
     window.finished(window.process.exitCode(), window.process.exitStatus())
     assert not output.exists()
     assert json.loads(window.job_path.read_text())['status'] == 'cancelled'
     window.close()
+
+
+@pytest.mark.skipif(os.name != 'nt', reason='Windows cooperative cancellation')
+def test_cancel_marker_interrupts_worker(tmp_path):
+    import subprocess
+    marker = tmp_path/'job.cancel'
+    script = """import sys, threading, time
+from pathlib import Path
+from coronahdr.desktop_jobs import _watch_cancel
+try:
+    threading.Thread(target=_watch_cancel, args=(Path(sys.argv[1]),), daemon=True).start()
+    while True:
+        time.sleep(.05)
+except KeyboardInterrupt:
+    print('cancelled')
+"""
+    marker.touch()
+    result = subprocess.run([sys.executable, '-c', script, str(marker)], capture_output=True,
+                            text=True, timeout=15, check=True)
+    assert result.stdout.strip() == 'cancelled'
 
 
 def test_cancellation_stops_worker_with_parallel_threads(app, source, tmp_path):
@@ -435,7 +467,9 @@ def test_cancellation_stops_worker_with_parallel_threads(app, source, tmp_path):
     assert window.process.waitForStarted(5000)
     assert window.process.waitForReadyRead(5000)
     window.cancel_job()
-    assert window.process.waitForFinished(5000)
+    from PySide6.QtTest import QSignalSpy
+    finished = QSignalSpy(window.process.finished)
+    assert window.process.state() == QProcess.ProcessState.NotRunning or finished.wait(5000)
     window.finished(window.process.exitCode(), window.process.exitStatus())
     assert not (tmp_path/'cancelled-parallel').exists()
     assert json.loads(window.job_path.read_text())['status'] == 'cancelled'
@@ -491,6 +525,61 @@ def test_import_dialog_assigns_roles_without_inventing_state(app, tmp_path):
     dialog.close()
 
 
+@pytest.mark.parametrize('style', ['native', 'forward', 'mixed'] if os.name == 'nt' else ['native', 'literal-backslash'])
+def test_all_desktop_folder_fields_use_actual_directories(app, source, tmp_path, monkeypatch, style):
+    from coronahdr.desktop_folders import FolderDialog
+    from coronahdr.desktop_jobs import unfinished_jobs
+    from coronahdr.folder_import import ROLES
+    from coronahdr.job_settings import read_settings
+
+    def entered(path):
+        if style == 'forward':
+            return path.as_posix() + '/'
+        if style == 'mixed':
+            return str(path.parent) + '/' + path.name + '\\'
+        return str(path) + os.sep
+
+    base = tmp_path/('Session\\A' if style == 'literal-backslash' else 'Session A')/'\u65e5\u98df 2026'
+    work = base/'Temporary files'
+    work.mkdir(parents=True)
+    folders = {role: base/'Images'/role for role in ROLES}
+    dialog = FolderDialog()
+    for role, folder in folders.items():
+        folder.mkdir(parents=True)
+        dialog.folders[role].setText(entered(folder))
+    assert Path(dialog.destination.text()) == folders['light'].parent/'HDR_output'
+    image = folders['light']/'light.nef'
+    image.write_bytes(b'fixture')
+    dialog.destination.setText(entered(base/'Final images'))
+    dialog.temporary.setText(entered(work))
+    dialog.submit()
+    assert dialog.result() == dialog.DialogCode.Accepted, dialog.status.text()
+    saved, options = read_settings(dialog.job['settings_path'])
+    assert {role: Path(value) for role, value in saved.items()} == folders
+    assert Path(options['temporary']) == work
+    assert Path(options['destination']) == base/'Final images'
+    assert dialog.job_path in [path for path, _ in unfinished_jobs(entered(work))]
+
+    recipe = ImportDialog()
+    recipe.add_paths('light', [image])
+    recipe.destination.setText(entered(base/'Recipe output'))
+    recipe.temporary.setText(entered(work))
+    recipe.submit()
+    assert Path(recipe.job['destination']) == base/'Recipe output'
+    assert recipe.job_path.is_relative_to(work)
+
+    root, review = source
+    window = CoronaWindow(entered(root), str(review))
+    monkeypatch.setattr(window, 'launch_job', lambda: None)
+    window.destination.setText(entered(base/'Reviewed output'))
+    window.temporary.setText(entered(work))
+    window.start_job()
+    assert window.loaded_source == root
+    assert window.job_path.is_relative_to(work), window.status.text()
+    assert Path(window.job['destination']) == base/'Reviewed output'
+    window.close()
+
+
 def test_output_accepts_any_drive_but_never_replaces_existing_paths(tmp_path):
     assert output_path(Path.cwd()/'internal-output-must-not-exist').parent == Path.cwd()
     assert output_path(tmp_path) == tmp_path.resolve()
@@ -524,6 +613,31 @@ def test_separate_temporary_and_output_locations(source, tmp_path, method):
     publish_job(path)
     assert (final/'product/master.tiff').read_bytes() == b'finished product'
     assert (final/'product').resolve().is_relative_to(final)
+
+
+@pytest.mark.skipif(os.name != 'nt', reason='Windows publication')
+def test_windows_unicode_publication_without_links(tmp_path, monkeypatch):
+    from coronahdr.desktop_jobs import is_published, output_base_name
+    for char in '<>"|?*':
+        with pytest.raises(ValueError):
+            output_base_name('bad'+char)
+    result = tmp_path/'result'
+    (result/'nested').mkdir(parents=True)
+    (result/'nested'/'extra').write_bytes(b'data')
+    (result/'report.json').write_text('{}')
+    for ext in ('fits', 'tiff'):
+        (result/f'master.{ext}').write_bytes(b'image')
+    destination = tmp_path/'\u65e5\u98df'
+    record = tmp_path/'job.json'
+    record.write_text(json.dumps(dict(result=str(result), destination=str(destination))))
+    def different_drive(*args):
+        raise ValueError('different drives')
+    monkeypatch.setattr(os.path, 'relpath', different_drive)
+    publish_job(record)
+    saved = json.loads(record.read_text())
+    assert is_published(saved)
+    (destination/'nested'/'extra').write_bytes(b'changed')
+    assert not is_published(saved)
 
 
 def test_invalid_temporary_location_creates_no_job(source, tmp_path):
@@ -1253,14 +1367,15 @@ def test_publish_into_existing_folder_preserves_files(source, tmp_path, monkeypa
         (result/name).write_bytes(b'fixture')
     assert not is_published(job)
     if fail_publication:
-        original = Path.symlink_to
+        operation = 'rename' if os.name == 'nt' else 'symlink_to'
+        original = getattr(Path, operation)
         calls = []
         def failing_link(target, *args, **kwargs):
             calls.append(target)
             if len(calls) == 2:
                 raise OSError('Simulated publication failure')
             return original(target, *args, **kwargs)
-        monkeypatch.setattr(Path, 'symlink_to', failing_link)
+        monkeypatch.setattr(Path, operation, failing_link)
         with pytest.raises(OSError, match='Simulated'):
             publish_job(path)
         assert [p.name for p in output.iterdir()] == ['notes.txt']
@@ -1269,8 +1384,9 @@ def test_publish_into_existing_folder_preserves_files(source, tmp_path, monkeypa
         publish_job(path)
         assert output.is_dir() and not output.is_symlink()
         assert (output/'master.tiff').read_bytes() == b'fixture'
-        assert is_published(job)
-        assert json.loads(path.read_text())['status'] == 'completed'
+        saved = json.loads(path.read_text())
+        assert is_published(saved)
+        assert saved['status'] == 'completed'
     assert (output/'notes.txt').read_text() == 'keep me'
 
 
@@ -1376,7 +1492,7 @@ def test_about_window_shows_credits_and_project_links(app):
     window = CoronaWindow()
     window.show()
     app.processEvents()
-    assert [action.text() for action in window.more_button.menu().actions()] == ['Resume / revise…', 'Clean up temporary data…', 'About CoronaHDR']
+    assert [action.text() for action in window.more_button.menu().actions()] == ['Resume / revise…', 'Clean up temporary data…', 'About CoronaHDR', 'Inspect lunar coverage']
     window.about_button.click()
     app.processEvents()
     dialog = next(child for child in window.findChildren(QDialog) if child.windowTitle() == 'About CoronaHDR')
@@ -1591,6 +1707,22 @@ def test_frame_review_dialog_keyboard_selection_and_cancel(app):
     assert module.review_alignment_frames(None, rows) is None
 
 
+def test_lunar_overlay_distinguishes_supported_and_missing_samples(app, tmp_path):
+    from astropy.io import fits
+    data = np.ones((16, 16, 3), dtype=np.float32)
+    data[:, :2] = np.nan
+    mask = np.zeros((16, 16), dtype=np.uint8)
+    mask[:, 1:3] = 1
+    path = tmp_path/'master.tiff'
+    tifffile.imwrite(path, data, photometric='rgb')
+    fits.writeto(tmp_path/'lunar.fits', mask)
+    preview, _ = inspection_preview(path, lunar_overlay=True)
+    assert preview.pixelColor(0, 0).red() == 255
+    assert preview.pixelColor(1, 0).blue() == 240
+    assert preview.pixelColor(2, 0).green() > preview.pixelColor(2, 0).red()
+    np.testing.assert_array_equal(tifffile.imread(path), data)
+
+
 def test_conservative_frame_table_allows_only_qualified_selection(app, monkeypatch):
     import coronahdr.desktop as module
     from PySide6.QtCore import Qt
@@ -1598,18 +1730,23 @@ def test_conservative_frame_table_allows_only_qualified_selection(app, monkeypat
     rows = [dict(index=0, filename='reference.nef', status='accepted', reference=True, reason='Passed'),
             dict(index=1, filename='accepted.nef', status='accepted', reason='Passed',
                  measurements=dict(correlation=.95, median_error=.12, regional_error=.19)),
-            dict(index=2, filename='rejected.nef', status='rejected', reason='Radiometric disagreement')]
+            dict(index=2, filename='rejected.nef', status='rejected', reason='Radiometric disagreement'),
+            dict(index=3, filename='candidate.nef', status='recoverable', reason='Matched',
+                 measurements=dict(matched_error=.05, matched_regional_error=.08))]
     def select(dialog):
         table = dialog.findChild(QTableWidget)
         assert table.item(0, 0).checkState() == Qt.CheckState.Checked
         assert not table.item(0, 0).flags() & Qt.ItemFlag.ItemIsUserCheckable
         assert not table.item(2, 0).flags() & Qt.ItemFlag.ItemIsUserCheckable
         assert table.item(2, 7).text() == 'Radiometric disagreement'
+        assert table.item(3, 0).checkState() == Qt.CheckState.Unchecked
+        assert '5.0%' in table.item(3, 7).text()
+        table.item(3, 0).setCheckState(Qt.CheckState.Checked)
         assert table.item(1, 5).text() == '12.0%'
         table.item(1, 0).setCheckState(Qt.CheckState.Unchecked)
         return QDialog.DialogCode.Accepted
     monkeypatch.setattr(QDialog, 'exec', select)
-    assert module.review_alignment_frames(None, rows, conservative=True) == [0]
+    assert module.review_alignment_frames(None, rows, conservative=True) == [0, 3]
 
 
 def test_resume_button_finds_saved_work_and_launches(app, monkeypatch, tmp_path):
@@ -1719,7 +1856,7 @@ def test_more_menu_opens_about_window(app):
     from PySide6.QtWidgets import QDialog
     window = CoronaWindow()
     window.show()
-    window.more_button.menu().actions()[-1].trigger()
+    window.more_button.menu().actions()[-2].trigger()
     app.processEvents()
     dialog = next(child for child in window.findChildren(QDialog) if child.windowTitle() == 'About CoronaHDR')
     assert dialog.isVisible()

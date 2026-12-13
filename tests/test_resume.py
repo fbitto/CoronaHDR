@@ -1,5 +1,5 @@
 """Discover and continue folder jobs without replacing their old data."""
-import fcntl
+from coronahdr.locking import lock_job
 import json
 from pathlib import Path
 import pytest
@@ -43,7 +43,7 @@ def test_discovery_and_resume_preserve_previous_attempt(tmp_path, monkeypatch):
 def test_active_jobs_are_not_resumed(tmp_path, monkeypatch):
     path, job = folder_job(tmp_path, monkeypatch)
     with path.with_suffix('.lock').open('a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        lock_job(lock)
         assert unfinished_jobs(tmp_path) == []
         with pytest.raises(ValueError, match='still processing'):
             resume_folder_job(path)

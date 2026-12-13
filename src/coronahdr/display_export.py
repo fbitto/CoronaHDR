@@ -36,7 +36,7 @@ def source_image(path):
             hdus.close()
     else:
         try:
-            data = tifffile.memmap(path)
+            data = tifffile.memmap(path, mode='r')
         except ValueError:
             data = tifffile.imread(path)
         yield data
@@ -162,7 +162,7 @@ def export(path, destination, levels, gains, repair, identity, filter_config=Non
             try:
                 os.link(source, target)
             except OSError as error:
-                if error.errno not in (errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EXDEV):
+                if error.errno not in (errno.EPERM, errno.EACCES, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EXDEV):
                     raise
                 with source.open('rb') as src, target.open('xb') as dst:
                     info = os.fstat(dst.fileno())

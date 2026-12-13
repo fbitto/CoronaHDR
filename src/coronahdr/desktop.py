@@ -4,6 +4,7 @@ import codecs
 from html import escape
 from importlib import metadata
 import math
+import time
 from pathlib import Path
 import re
 import sys
@@ -11,7 +12,7 @@ import sys
 import numpy as np
 import tifffile
 from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, QRunnable, QThreadPool, QTimer, Qt, QUrl, Signal
-from PySide6.QtGui import QDesktopServices, QFontDatabase, QImage, QTextCursor
+from PySide6.QtGui import QPixmap, QDesktopServices, QFontDatabase, QImage, QTextCursor
 from PySide6.QtWidgets import (QAbstractButton, QApplication, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QGridLayout, QHBoxLayout,
     QLabel, QLineEdit, QMainWindow, QPlainTextEdit, QProgressBar, QPushButton,
     QSizePolicy, QScrollArea, QSplitter, QTableWidget, QTableWidgetItem, QTextBrowser, QMenu, QVBoxLayout, QWidget)
@@ -30,7 +31,7 @@ def review_alignment_frames(parent, rows, *, conservative=False):
     dialog.resize(1000, 550)
     layout = QVBoxLayout(dialog)
     note = QLabel('Review preparation results and choose qualified frames. The reference is required. '
-        'Rejected frames cannot be selected. Scientific stacking may apply additional radiometric checks.' if conservative else
+        'Recoverable frames passed aesthetic matching and are unchecked by default. Rejected frames cannot be selected.' if conservative else
         'Review alignment results. Candidate frames are excluded unless checked. '
         'Including them relaxes the displayed alignment checks for those frames only. '
         'Misalignment can blur or double coronal detail and affect hot-pixel detection. '
@@ -54,10 +55,10 @@ def review_alignment_frames(parent, rows, *, conservative=False):
     table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
     for row_number, row in enumerate(rows):
         item = QTableWidgetItem()
-        selectable = row['status'] == ('accepted' if conservative else 'candidate')
+        selectable = row['status'] in ('accepted', 'recoverable') if conservative else row['status'] == 'candidate'
         item.setFlags((Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable)
                       if selectable and not row.get('reference') else Qt.ItemFlag.NoItemFlags)
-        item.setCheckState(Qt.CheckState.Checked if conservative and selectable else Qt.CheckState.Unchecked)
+        item.setCheckState(Qt.CheckState.Checked if conservative and row['status'] == 'accepted' else Qt.CheckState.Unchecked)
         table.setItem(row_number, 0, item)
         measurements = row.get('measurements', {})
         check = measurements.get('independent_check', {})
@@ -70,8 +71,12 @@ def review_alignment_frames(parent, rows, *, conservative=False):
         if conservative and not row.get('reference'):
             rotation = f'{100*measurements["median_error"]:.1f}%' if rotation != '—' else rotation
             difference = f'{100*measurements["regional_error"]:.1f}%' if difference != '—' else difference
+        reason = row['reason']
+        if measurements.get('matched_error') is not None:
+            reason += (f" (matched {measurements['matched_error']:.1%}, "
+                       f"worst region {measurements['matched_regional_error']:.1%})")
         values = (row['filename'], row['status'].capitalize(), exposure_labels(row.get('exposure_s'))[1],
-                  correlation, rotation, difference, row['reason'])
+                  correlation, rotation, difference, reason)
         for column, value in enumerate(values, 1):
             table.setItem(row_number, column, QTableWidgetItem(value))
             table.item(row_number, column).setToolTip(table.horizontalHeaderItem(column).toolTip() or value)
@@ -85,7 +90,7 @@ def review_alignment_frames(parent, rows, *, conservative=False):
     if dialog.exec() != QDialog.DialogCode.Accepted:
         return None
     return [row['index'] for i, row in enumerate(rows)
-            if row['status'] == ('accepted' if conservative else 'candidate') and table.item(i, 0).checkState() == Qt.CheckState.Checked]
+            if row['status'] in (('accepted', 'recoverable') if conservative else ('candidate',)) and table.item(i, 0).checkState() == Qt.CheckState.Checked]
 
 
 def exposure_labels(value):
@@ -110,8 +115,8 @@ def exposure_labels(value):
     return f'{seconds:.5f}', nominal
 
 
-def inspection_preview(path, high=None):
-    image = tifffile.memmap(path)
+def inspection_preview(path, high=None, *, lunar_overlay=False):
+    image = tifffile.memmap(path, mode='r')
     step = max(1, int(np.ceil(max(image.shape[:2])/1000)))
     a = np.array(image[::step, ::step], dtype=float)
     if a.ndim == 2:
@@ -126,6 +131,15 @@ def inspection_preview(path, high=None):
     display = np.arcsinh(np.maximum(np.nan_to_num(a), 0)/soft)/np.arcsinh(high/soft)
     rgb = np.ascontiguousarray(np.rint(np.clip(display, 0, 1)*255).astype('uint8'))
     rgb[~valid] = 48
+    if lunar_overlay:
+        from astropy.io import fits
+        with fits.open(Path(path).with_name('lunar.fits'), memmap=True) as hdus:
+            if hdus[0].data.shape != image.shape[:2]:
+                raise ValueError('Lunar mask and master dimensions disagree')
+            lunar = hdus[0].data[::step, ::step] > 0
+        rgb[lunar & valid] = rgb[lunar & valid]//2 + np.array([0, 100, 120], dtype=np.uint8)
+        rgb[lunar & ~valid] = [40, 100, 240]
+        rgb[~lunar & ~valid] = [255, 75, 35]
     qimage = QImage(rgb.data, rgb.shape[1], rgb.shape[0], rgb.strides[0], QImage.Format.Format_RGB888).copy()
     return qimage, high
 
@@ -321,9 +335,18 @@ class CoronaWindow(QMainWindow):
             action = menu.addAction(button.text())
             action.triggered.connect(button.click)
             menu_items.append((action, button))
+        self.mask_action = menu.addAction('Inspect lunar coverage')
+        self.mask_action.setEnabled(False)
+        self.mask_action.triggered.connect(self.inspect_lunar)
         menu.aboutToShow.connect(lambda: [action.setEnabled(button.isEnabled()) for action, button in menu_items])
         self.more_button.setMenu(menu)
         actions_bar.addWidget(self.more_button, 1)
+        if sys.platform == 'win32':
+            buttons = (self.import_button, self.open_image_button, self.more_button)
+            width = max(button.minimumSizeHint().width() for button in buttons)
+            for button in buttons:
+                button.setMinimumWidth(width)
+            controls.setMinimumWidth(max(360, 3 * width + 60))
         settings_layout.addLayout(actions_bar)
         if not source:
             intro = QLabel('Create an HDR stack or open an existing master for inspection.')
@@ -721,7 +744,25 @@ class CoronaWindow(QMainWindow):
         except (OSError, ValueError, KeyError, TypeError) as error:
             self.status.setText(str(error))
 
+    def inspect_lunar(self):
+        try:
+            image, _ = inspection_preview(self.mask_source, lunar_overlay=True)
+        except (OSError, ValueError, KeyError) as error:
+            self.status.setText(f'Cannot inspect lunar coverage: {error}')
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle('Lunar coverage of the last completed HDR')
+        layout = QVBoxLayout(dialog)
+        label = QLabel()
+        label.setPixmap(QPixmap.fromImage(image).scaled(
+            dialog.screen().availableGeometry().size() * .8, Qt.AspectRatioMode.KeepAspectRatio))
+        layout.addWidget(label)
+        layout.addWidget(QLabel('Cyan = partly masked with valid data    Blue = lunar-region gap    Orange = other gap'))
+        dialog.exec()
+
     def launch_job(self):
+        self.started_at = time.monotonic()
+        self.mask_action.setEnabled(False)
         self.saved_log_generation += 1
         self.loaded_log_path = None
         self.hdr_preview.export_directory = Path(self.job['destination'])
@@ -756,7 +797,8 @@ class CoronaWindow(QMainWindow):
         self.process = QProcess(self)
         self.process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
         environment = QProcessEnvironment.systemEnvironment()
-        environment.insert('PYTHONUNBUFFERED', '1')
+        environment.insert('PYTHONUTF8', '1')
+        environment.insert('PYTHONIOENCODING', 'utf-8')
         environment.insert('CORONAHDR_INTERACTIVE', '1')
         self.process.setProcessEnvironment(environment)
         self.process.readyReadStandardOutput.connect(self.read_process)
@@ -778,13 +820,17 @@ class CoronaWindow(QMainWindow):
         self.open_button.setEnabled(False)
         self.diagnostics_button.hide()
         self.status.setText('Processing in the background. You may cancel safely.')
-        self.process.start(sys.executable, ['-u', '-m', 'coronahdr.desktop_jobs', str(self.job_path)])
+        flags = ['-I', '-B'] if sys.flags.isolated else []
+        self.process.start(sys.executable, [*flags, '-X', 'utf8', '-u', '-m', 'coronahdr.desktop_jobs', str(self.job_path)])
 
     def show_activity(self, text, completed=None, total=None, unit=None):
         prefix = ''
         if self.current_stage is not None:
             names = [name for _, name in self.stage_names]
             prefix = f'Step {self.current_stage+1} of {len(names)} — {names[self.current_stage]}: '
+        if hasattr(self, 'started_at'):
+            minutes, seconds = divmod(int(time.monotonic() - self.started_at), 60)
+            prefix = f'{minutes:02d}:{seconds:02d}  ' + prefix
         self.status.setText(prefix + text)
         if completed is None or total is None or total <= 0:
             self.progress.setRange(0, 0)
@@ -864,7 +910,10 @@ class CoronaWindow(QMainWindow):
                 self.show_activity(f'Preparing {self.active_hdr_mode} processing…')
             frame_match = re.search(r'Prepared full field (\d+)/(\d+)', line)
             row_match = re.search(r'HDR rows \d+:(\d+) of (\d+)', line)
-            if frame_match:
+            matching = re.search(r'(Empirical match|Feathering frame|Checking recovery) (\d+)/(\d+)', line)
+            if matching:
+                self.show_activity(matching[1], int(matching[2]), int(matching[3]), 'frames')
+            elif frame_match:
                 done, total = int(frame_match[1]), int(frame_match[2])
                 if done == total:
                     self.show_activity('Preparing alignment…')
@@ -959,8 +1008,16 @@ class CoronaWindow(QMainWindow):
             self.cancel_button.setEnabled(False)
             self.status.setText('Cancelling… partial job files are retained; no result will be published.')
             process = self.process
-            process.terminate()
-            QTimer.singleShot(5000, process, process.kill)
+            if sys.platform == 'win32':
+                try:
+                    self.job_path.with_suffix('.cancel').touch()
+                except OSError:
+                    process.kill()
+                    return
+                QTimer.singleShot(3000, process, process.kill)
+            else:
+                process.terminate()
+                QTimer.singleShot(5000, process, process.kill)
 
     def finished(self, exit_code, exit_status):
         self.read_process(final=True)
@@ -975,7 +1032,7 @@ class CoronaWindow(QMainWindow):
         self.job = job
         for message in job.get('warnings', []):
             self.add_warning(message)
-        if (job.get('status') != 'completed' and job.get('publication') == 'standalone_final_files_v1'
+        if (job.get('status') != 'completed' and job.get('publication') in ('standalone_final_files_v1', 'copied_results_v1')
                 and job.get('published_files')):
             self.import_button.setEnabled(False)
             self.resume_button.setEnabled(False)
@@ -1019,7 +1076,13 @@ class CoronaWindow(QMainWindow):
                        f'Completed. {formats} is ready, but the job log could not be saved in the output folder.')
             if job.get('publication') == 'standalone_final_files_v1':
                 message += ' Reports and masks are in the temporary job folder.'
+            if job.get('accepted_indices'):
+                message += f" {len(job['accepted_indices'])} frames used."
+            if hasattr(self, 'started_at'):
+                minutes, seconds = divmod(int(time.monotonic() - self.started_at), 60)
+                message += f' Elapsed {minutes:02d}:{seconds:02d}.'
             self.status.setText(f'{message} {len(self.warnings)} warning(s).')
+            self.status.setToolTip(self.status.text())
             self.open_button.setEnabled(True)
             self.open_button.show()
             if job.get('publication') == 'standalone_final_files_v1':
@@ -1034,6 +1097,12 @@ class CoronaWindow(QMainWindow):
                 preview /= 'master.tiff'
             else:
                 preview /= 'master.tiff'
+            if self.job.get('result'):
+                folder = Path(self.job['result'])
+                if job.get('hdr_mode') == 'both':
+                    folder /= 'aesthetic'
+                self.mask_source = folder/'master.tiff'
+                self.mask_action.setEnabled(self.mask_source.is_file() and (folder/'lunar.fits').is_file())
             self.show_preview(preview)
         elif self.cancel_requested:
             self.progress.setFormat('Cancelled')

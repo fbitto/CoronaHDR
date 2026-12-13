@@ -37,6 +37,7 @@ def select_qualified_frames(rows):
     required = {row['index'] for row in rows if row.get('reference')}
     if os.environ.get('CORONAHDR_INTERACTIVE') != '1':
         return [row['index'] for row in rows if row['index'] in qualified]
+    qualified.update(row['index'] for row in rows if row['status'] == 'recoverable')
     print('CORONAHDR_SELECTION_REVIEW ' + json.dumps(rows), flush=True)
     try:
         answer = json.loads(input())

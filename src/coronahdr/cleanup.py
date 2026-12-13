@@ -1,5 +1,5 @@
 """Conservative cleanup of application-owned job directories."""
-import fcntl
+from coronahdr.locking import lock_job
 import hashlib
 import json
 import os
@@ -29,7 +29,7 @@ def _locked(path):
         return True
     with lock.open('a') as stream:
         try:
-            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            lock_job(stream)
             return False
         except BlockingIOError:
             return True
@@ -43,6 +43,8 @@ def _files(root):
         for name in directories + files:
             path = Path(current)/name
             info = path.lstat()
+            if path.is_junction():
+                raise ValueError(f'Junction inside job: {path}')
             if not stat.S_ISLNK(info.st_mode) and info.st_dev != device:
                 raise ValueError(f'Mounted filesystem inside job: {path}')
             yield path, info
@@ -58,10 +60,10 @@ def scan_jobs(locations, progress=lambda message: None):
             unavailable.append(str(location))
             continue
         base = (location/'.coronahdr-jobs')
-        if base.is_symlink() or not base.is_dir():
+        if base.is_symlink() or base.is_junction() or not base.is_dir():
             continue
         for root in sorted(base.iterdir()):
-            if root.is_symlink() or not root.is_dir() or not re.fullmatch(r'[0-9a-f]{32}', root.name):
+            if root.is_symlink() or root.is_junction() or not root.is_dir() or not re.fullmatch(r'[0-9a-f]{32}', root.name):
                 continue
             real = root.resolve()
             if real in seen:
@@ -104,7 +106,7 @@ def scan_jobs(locations, progress=lambda message: None):
 
 def _references(job, root):
     for value in _strings(job):
-        if not value.startswith('/'):
+        if not Path(value).is_absolute():
             continue
         try:
             if Path(value).resolve().is_relative_to(root):
@@ -124,7 +126,7 @@ def _preserve_logs(root, destination):
     for path, info in logs:
         if not stat.S_ISREG(info.st_mode):
             raise ValueError(f'Cannot safely preserve linked log: {path}')
-        relative = str(path.relative_to(root)).replace('/', '_')
+        relative = '_'.join(path.relative_to(root).parts)
         target = destination/f'CoronaHDR_{root.name}_{relative}'
         with path.open('rb') as source:
             digest = hashlib.file_digest(source, 'sha256').hexdigest()
@@ -159,6 +161,48 @@ def _preserve_logs(root, destination):
             raise
 
 
+def _remove_windows(root, lock, identity):
+    # Pin every ancestor against rename while deleting children, never follow reparse points.
+    import ctypes
+    from ctypes import wintypes
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    create = kernel.CreateFileW
+    create.restype = wintypes.HANDLE
+    create.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                       wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+
+    def remove(directory):
+        # SHARE_READ | SHARE_WRITE, OPEN_EXISTING, BACKUP_SEMANTICS | OPEN_REPARSE_POINT
+        handle = create(str(directory), 0x80, 3, None, 3, 0x02200000, None)
+        if handle == wintypes.HANDLE(-1).value:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            info = directory.lstat()
+            if info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                raise ValueError(f'Unsafe directory: {directory}')
+            if directory == root and (info.st_dev, info.st_ino) != identity:
+                raise ValueError('Job location changed')
+            for path in directory.iterdir():
+                if directory == root and path.name in ('job.lock', 'job.json'):
+                    continue
+                if path.is_junction():
+                    raise ValueError(f'Junction inside job: {path}')
+                if path.is_symlink() or not path.is_dir():
+                    path.unlink()
+                else:
+                    remove(path)
+            if directory == root:
+                (root/'job.json').unlink()
+                lock.close()
+                (root/'job.lock').unlink()
+        finally:
+            kernel.CloseHandle(handle)
+        directory.rmdir()
+
+    remove(root)
+
+
 def clean_jobs(locations, selected, progress=lambda message: None):
     """Remove selected, verified jobs; never follow links or cross mounts."""
     snapshot = scan_jobs(locations, progress)
@@ -187,7 +231,7 @@ def clean_jobs(locations, selected, progress=lambda message: None):
                     raise ValueError('Job lock is a symlink')
                 lock = lock_path.open('a')
                 try:
-                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    lock_job(lock)
                 except BaseException:
                     lock.close()
                     raise
@@ -196,7 +240,7 @@ def clean_jobs(locations, selected, progress=lambda message: None):
                 entry['job'] = job
                 entry['references'][0] = job
                 list(_files(root))
-                if not shutil.rmtree.avoids_symlink_attacks:
+                if os.name != 'nt' and not shutil.rmtree.avoids_symlink_attacks:
                     raise ValueError('Safe deletion is not available on this platform')
                 for other in known.values():
                     destination = other['job'].get('destination')
@@ -206,7 +250,7 @@ def clean_jobs(locations, selected, progress=lambda message: None):
                         if folder and Path(folder).resolve().is_relative_to(root):
                             raise ValueError('An original input folder is inside this job')
                 result = Path(job['result'])
-                if job.get('publication') == 'standalone_final_files_v1':
+                if job.get('publication') in ('standalone_final_files_v1', 'copied_results_v1'):
                     if job.get('status') == 'completed' and not is_published(job):
                         raise ValueError('Published final images could not be verified')
                     for filename in job.get('published_files', {}):
@@ -274,7 +318,10 @@ def clean_jobs(locations, selected, progress=lambda message: None):
                         raise ValueError('Job location changed')
                     list(_files(root))
                     size = known[name]['bytes']
-                    shutil.rmtree(root)
+                    if os.name == 'nt':
+                        _remove_windows(root, locks[name], known[name]['identity'])
+                    else:
+                        shutil.rmtree(root)
                     if root.exists() or root.is_symlink():
                         raise OSError('Job folder still exists after deletion')
                     outcome[name] = dict(status='removed', estimated_bytes=size)

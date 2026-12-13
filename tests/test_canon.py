@@ -97,7 +97,8 @@ def test_canon_preparation_exports_hash_bound_translation_geometry(tmp_path, mon
     recipe = dict(processing=dict(registration_roi_xywh=[0, 0, 512, 512]))
     monkeypatch.setattr(module, 'canon_recipe', lambda *args: recipe)
     calls = []
-    def run(manifest, source):
+    def run(manifest, source, *, prepare_only):
+        assert prepare_only
         calls.append(json.loads(manifest.read_text()))
         return dict(reference=0, inputs=[dict(metadata=dict(source_sha256='original'))],
                     transformations=[dict(index=0, shift_dy_dx=[2., -3.], path=[0])])
@@ -209,7 +210,8 @@ def test_resume_acquisition_dispatches_preparation_checkpoint(tmp_path, monkeypa
         (checkpoint.parent/'report.json').write_text('{')
     recipe = dict(max_shift=256, processing=dict(registration_roi_xywh=[0, 0, 512, 512]))
     (tmp_path/'previous/recipe.json').write_text(json.dumps(recipe))
-    def run(manifest, source):
+    def run(manifest, source, *, prepare_only):
+        assert prepare_only
         saved = json.loads(manifest.read_text())
         assert saved['max_shift'] == 1024
         assert saved['processing']['cache_from'] == str(checkpoint)

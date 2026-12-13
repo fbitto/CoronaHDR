@@ -222,6 +222,47 @@ def test_conservative_selection_controls_defect_detection_and_stack(case, tmp_pa
     assert json.loads(path.read_text())['defect_selection'] == [0, 2]
 
 
+def test_recovery_keeps_scientific_geometry_and_reports_lunar_gaps(case, monkeypatch):
+    import numpy as np
+    from astropy.io import fits
+    from coronahdr.folder_import import run_folders
+    folders, source, work = case
+    transform = np.eye(3).tolist()
+    report = json.loads((source/'report.json').read_text())
+    report.update(reference=0, recipe=dict(reference=0), inputs=[
+        dict(path=f'{i}.NEF', metadata=dict(source_sha256=str(i), exposure_s=2**i)) for i in range(3)],
+        registration=dict(photometric_candidates={'2': dict(correlation=.99)}),
+        rejected_frames=[dict(index=2, reason='Reference-level radiometric disagreement')])
+    (source/'report.json').write_text(json.dumps(report))
+    geometry = source/'geometry.json'
+    geometry.write_text(json.dumps(dict(matrices_yx={'0': transform, '1': transform})))
+    output = work/'result'
+    path = work/'job.json'
+    path.write_text(json.dumps(dict(folders=folders, work=str(work), result=str(output), hdr_mode='aesthetic',
+                                    profile_source=str(source), profile_review=str(geometry))))
+    monkeypatch.setattr('coronahdr.folder_import.match_profile', lambda *args: ([0, 1, 2], {}))
+    monkeypatch.setattr('coronahdr.aesthetic_pipeline.assess_candidates', lambda *args:
+        {'2': dict(qualified=True, matrix_yx=transform, reason='Passed', matched_error=.08, matched_regional_error=.11)})
+    def choose(rows):
+        assert rows[2]['status'] == 'recoverable'
+        return [0, 1, 2]
+    monkeypatch.setattr('coronahdr.decisions.select_qualified_frames', choose)
+    def aesthetic(profile, review, output, indices, work_directory):
+        assert '2' in json.loads(Path(review).read_text())['matrices_yx']
+        Path(output).mkdir()
+        for name, array in [('support', [1, 0]), ('lunar', [0, 3]), ('unresolved_saturation', [0, 0])]:
+            fits.writeto(Path(output)/f'{name}.fits', np.array([array], dtype='uint8'))
+        return dict(accepted_indices=indices, warnings=[])
+    monkeypatch.setattr('coronahdr.aesthetic_pipeline.build_aesthetic_hdr', aesthetic)
+    run_folders(path)
+    assert '2' not in json.loads(geometry.read_text())['matrices_yx']
+    saved = json.loads((output/'report.json').read_text())
+    assert saved['recovered_indices'] == [2]
+    assert saved['coverage_summary']['unsupported_lunar'] == 1
+    assert saved['coverage_summary']['unsupported_outside_lunar'] == 0
+    assert not any('without valid observations' in warning for warning in saved['warnings'])
+
+
 def test_saved_registration_offers_wider_retry_from_cached_preparation(case, monkeypatch):
     from coronahdr.folder_import import run_folders
     folders, source, work = case
@@ -240,7 +281,8 @@ def test_saved_registration_offers_wider_retry_from_cached_preparation(case, mon
         prompts.append(message)
         return choices[0]
     monkeypatch.setattr('coronahdr.decisions.ask', choose)
-    def run(manifest, output):
+    def run(manifest, output, *, prepare_only):
+        assert prepare_only
         recipe = json.loads(manifest.read_text())
         assert recipe['max_shift'] == 5716
         assert recipe['processing']['cache_from'] == str(source)

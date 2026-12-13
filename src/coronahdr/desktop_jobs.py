@@ -3,7 +3,7 @@ import json
 import os
 from pathlib import Path
 import sys
-import fcntl
+from coronahdr.locking import lock_job
 import shutil
 import hashlib
 import signal
@@ -96,6 +96,8 @@ def output_base_name(value):
     if not isinstance(value, str):
         raise ValueError('Output base name must be text')
     value = value.strip()
+    if os.name == 'nt' and any(c in value for c in '<>"|?*'):
+        raise ValueError('Output base name contains invalid Windows filename characters')
     if (len(value) > 150 or len(value.encode('utf-8')) > 200 or value in ('.', '..') or any(c in value for c in '/\\:')
             or any(ord(c) < 32 for c in value)):
         raise ValueError('Output base name must be a single file name without path separators')
@@ -299,7 +301,7 @@ def unfinished_jobs(temporary, *, include_completed=False):
                     (not include_completed and (job.get('status') == 'completed' or is_published(job)))):
                 continue
             with path.with_suffix('.lock').open('a') as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                lock_job(lock)
             found.append((path, job))
         except (OSError, ValueError, KeyError, TypeError):
             continue
@@ -315,7 +317,7 @@ def resume_folder_job(path, *, destination=None, base_name=None):
         raise ValueError('Select an unfinished folder job')
     with path.with_suffix('.lock').open('a') as lock:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            lock_job(lock)
         except BlockingIOError:
             raise ValueError('This job is still processing') from None
         standalone = job.get('publication') == 'standalone_final_files_v1'
@@ -377,14 +379,18 @@ def required_result_files(job):
 
 def is_published(job):
     destination, result = Path(job['destination']), Path(job['result'])
-    if job.get('publication') == 'standalone_final_files_v1':
+    if job.get('publication') in ('standalone_final_files_v1', 'copied_results_v1'):
         recorded = job.get('published_files', {})
         expected = final_output_names(job.get('hdr_mode', 'aesthetic'), job.get('output_base_name', ''), job.get('output_format', 'both'))
-        if set(recorded) != set(expected):
+        if job['publication'] == 'copied_results_v1':
+            if not set(required_result_files(job)).issubset(recorded):
+                return False
+        elif set(recorded) != set(expected):
             return False
         for name, digest in recorded.items():
             target = destination/name
-            if target.is_symlink() or not target.is_file():
+            if (target.is_symlink() or not target.is_file()
+                    or not target.resolve().is_relative_to(destination.resolve())):
                 return False
             with target.open('rb') as stream:
                 if hashlib.file_digest(stream, 'sha256').hexdigest() != digest:
@@ -406,6 +412,18 @@ def publish_job(path):
     json.loads((result/'report.json').read_text())
     if job.get('publication') == 'standalone_final_files_v1':
         return publish_final_files(path, job)
+    if os.name == 'nt':
+        if destination.is_symlink() or destination.is_junction() or destination.resolve().is_relative_to(result.resolve()):
+            raise ValueError('Unsafe publication destination')
+        files = {}
+        for entry in result.rglob('*'):
+            if entry.is_symlink() or entry.is_junction():
+                raise ValueError(f'Linked result cannot be published: {entry}')
+            if entry.is_file():
+                name = entry.relative_to(result).as_posix()
+                files[name] = name
+        job['publication'] = 'copied_results_v1'
+        return publish_final_files(path, job, files)
     if destination.is_dir() and not destination.is_symlink():
         entries = list(result.iterdir())
         for entry in entries:
@@ -429,19 +447,25 @@ def publish_job(path):
     set_job_status(path, 'completed')
 
 
-def publish_final_files(path, job):
+def publish_final_files(path, job, files=None):
     """Copy only final images; never overwrite or depend on the temporary drive."""
     result, destination = Path(job['result']), Path(job['destination'])
     mode, base = job.get('hdr_mode', 'aesthetic'), job.get('output_base_name', '')
     output_format = job.get('output_format', 'both')
-    files = final_output_names(mode, base, output_format)
-    validate_folder_targets(destination, mode, base, standalone=True, output_format=output_format, check_settings=False)
+    if files is None:
+        files = final_output_names(mode, base, output_format)
+        validate_folder_targets(destination, mode, base, standalone=True, output_format=output_format, check_settings=False)
+    else:
+        for name in files:
+            target = destination/Path(name).parts[0]
+            if target.exists() or target.is_symlink():
+                raise FileExistsError(f'Existing output is never replaced: {target}')
     required = sum((result/relative).stat().st_size for relative in files.values())
     location = destination if destination.is_dir() else destination.parent
     if required > shutil.disk_usage(location).free:
         raise OSError('Not enough free space in the output location for the selected final files')
     destination.mkdir(exist_ok=True)
-    created, digests = [], {}
+    created, digests, directories = [], {}, []
     previous = signal.getsignal(signal.SIGTERM)
 
     def cancelled(signum, frame):
@@ -452,17 +476,33 @@ def publish_final_files(path, job):
         for name, relative in files.items():
             source, target = result/relative, destination/name
             try:
-                with source.open('rb') as src, target.open('xb') as dst:
+                if target.parent != destination:
+                    for parent in reversed(target.parents):
+                        if parent != destination and parent.is_relative_to(destination) and parent not in directories:
+                            parent.mkdir()
+                            directories.append(parent)
+                # Windows rename is exclusive. Keep incomplete copies out of final filenames.
+                staging = target.with_name(f'.{uuid4().hex}.tmp') if os.name == 'nt' else target
+                with source.open('rb') as src, staging.open('xb') as dst:
                     stat = os.fstat(dst.fileno())
-                    created.append((target, stat.st_dev, stat.st_ino))
+                    created.append((staging, stat.st_dev, stat.st_ino))
                     shutil.copyfileobj(src, dst, length=1024*1024)
             except FileExistsError:
                 raise OutputNameConflict(f'Output already contains {name}. Choose a different base name.') from None
-            with source.open('rb') as src, target.open('rb') as dst:
+            with source.open('rb') as src, staging.open('rb') as dst:
                 digest = hashlib.file_digest(src, 'sha256').hexdigest()
                 if hashlib.file_digest(dst, 'sha256').hexdigest() != digest:
                     raise OSError(f'Copied output failed verification: {name}')
             digests[name] = digest
+        if os.name == 'nt':
+            for index, name in enumerate(files):
+                staging, device, inode = created[index]
+                target = destination/name
+                try:
+                    staging.rename(target)
+                except FileExistsError:
+                    raise OutputNameConflict(f'Output already contains {name}. Choose a different base name.') from None
+                created[index] = (target, device, inode)
         settings_path = Path(job['settings_path']) if job.get('settings_path') else None
         if settings_path and settings_path.is_file():
             from .corona_filters import job_filter_context
@@ -506,6 +546,11 @@ def publish_final_files(path, job):
                     target.unlink()
             except FileNotFoundError:
                 pass
+        for directory in reversed(directories):
+            try:
+                directory.rmdir()
+            except OSError:
+                pass
         raise
     finally:
         signal.signal(signal.SIGTERM, previous)
@@ -537,16 +582,27 @@ def save_completed_log(job_path, job):
     return target
 
 
+def _watch_cancel(marker):
+    import _thread
+    import time
+    while not marker.exists():
+        time.sleep(.1)
+    _thread.interrupt_main()
+
+
 def main():
     if sys.version_info[:3] != (3, 14, 8):
         raise SystemExit('Desktop jobs require Python 3.14.8')
     path = Path(sys.argv[1])
     lock = path.with_suffix('.lock').open('a')
     try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        lock_job(lock)
     except BlockingIOError:
         raise SystemExit('This job is already processing') from None
     job = json.loads(path.read_text())
+    if os.name == 'nt':
+        from threading import Thread
+        Thread(target=_watch_cancel, args=(path.with_suffix('.cancel'),), daemon=True).start()
     set_job_status(path, 'running')
     try:
         from .folder_import import progress_stage
@@ -564,7 +620,9 @@ def main():
         with stage('publication'):
             publish_job(path)
     except BaseException as error:
-        set_job_status(path, 'failed', str(error))
+        if json.loads(path.read_text())['status'] != 'completed':
+            status = 'cancelled' if isinstance(error, KeyboardInterrupt) else 'failed'
+            set_job_status(path, status, str(error))
         raise
 
 

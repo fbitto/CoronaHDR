@@ -9,6 +9,56 @@ from coronahdr.aesthetic import apply_match, feather_reliability, fit_green_gain
 from coronahdr.streaming import CachedFrame, accumulate_tiled
 
 
+def test_recovery_uses_independent_blocks_and_checks_local_residuals():
+    from coronahdr.aesthetic_pipeline import recovery_errors
+    y, x = np.indices((96, 96))
+    held = (y//16+x//16) % 2 == 1
+    reference = np.full((96, 96, 3), 100.)
+    corrected = reference.copy()
+    corrected[~held] = 900
+    good = np.ones(held.shape, bool)
+    assert recovery_errors(reference, corrected, good)['matched_error'] == 0
+    corrected[:48, :48, 0] = 135
+    result = recovery_errors(reference, corrected, good)
+    assert result['matched_error'] == 0 and result['matched_regional_error'] == pytest.approx(.35)
+    with pytest.raises(ValueError, match='support'):
+        recovery_errors(reference, corrected, ~held)
+
+
+def test_independent_assessment_rejects_bad_geometry_and_local_clouds(monkeypatch):
+    import coronahdr.aesthetic_pipeline as pipeline
+    report = dict(reference=0, recipe=dict(processing={}), registration=dict(
+        geometrically_registered_indices=[0, 1, 2, 3],
+        photometric_candidates={str(i): dict(shift_dy_dx=[0, i], cycle_disagreement_px=cycle)
+                                for i, cycle in [(1, None), (2, .1), (3, .2)]}))
+    monkeypatch.setattr(pipeline, 'load_cached_run', lambda *args: ([None]*4, [], {}))
+    monkeypatch.setattr(pipeline, 'matching_image', lambda *args: (None, None))
+    def match(frames, index, *args, **kwargs):
+        assert kwargs['validate'] and index != 1
+        return np.ones((3, 4)), dict(matched_error=.05, matched_regional_error=.24 if index == 2 else .10)
+    monkeypatch.setattr(pipeline, 'match_frame', match)
+    result = pipeline.assess_candidates(None, report, [0, 1, 2, 3])
+    assert [key for key, value in result.items() if value['qualified']] == ['3']
+    assert result['3']['matrix_yx'][1][2] == 3
+    report['registration']['geometrically_registered_indices'].remove(3)
+    with pytest.raises(ValueError, match='registration'):
+        pipeline.assess_candidates(None, report, [3])
+
+
+def test_diagnostic_recovery_requires_user_selection(monkeypatch):
+    from coronahdr.decisions import select_qualified_frames
+    rows = [dict(index=0, status='accepted', reference=True), dict(index=1, status='recoverable'),
+            dict(index=2, status='rejected')]
+    monkeypatch.delenv('CORONAHDR_INTERACTIVE', raising=False)
+    assert select_qualified_frames(rows) == [0]
+    monkeypatch.setenv('CORONAHDR_INTERACTIVE', '1')
+    monkeypatch.setattr('builtins.input', lambda: '[0, 1]')
+    assert select_qualified_frames(rows) == [0, 1]
+    monkeypatch.setattr('builtins.input', lambda: '[0, 2]')
+    with pytest.raises(ValueError, match='invalid frame selection'):
+        select_qualified_frames(rows)
+
+
 def test_feather_never_invents_support_and_has_a_smooth_boundary():
     eligible = np.ones((160, 160), bool)
     eligible[:, :40] = False

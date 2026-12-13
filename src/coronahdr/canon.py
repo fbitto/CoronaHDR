@@ -89,7 +89,7 @@ def canon_recipe(folders, work, camera_family='Canon'):
                 overrides.update(response_group=json.dumps(group, sort_keys=True), lunar_disk=disk,
                     low_signal=2., limb_margin_px=8., lunar_mask_fit_median_residual_px=residual,
                     lunar_mask_provenance='closed-limb bin4 radial-gradient fit; exclusion only; unpadded radius; 8px limb_margin_px applied during preparation')
-                print(f'Measured {camera_family} exclusion: {path.name}, residual {residual:.3f}px', flush=True)
+                print(f'{camera_family} lunar mask fit: {path.name}, residual {residual:.3f}px', flush=True)
             elif role in ('dark', 'dark_flat'):
                 overrides['dark_contains_bias'] = True
             item = dict(path=str(path), overrides=overrides)
@@ -139,7 +139,7 @@ def prepare_canon(folders, work, output, camera_family='Canon', *, resume_from=N
             recipe['processing']['cache_from'] = str((previous/'prepared/preparation').resolve())
             print('Resuming from completed detector preparation', flush=True)
         manifest.write_text(json.dumps(recipe, indent=2)+'\n')
-        report = run_manifest(manifest, source)
+        report = run_manifest(manifest, source, prepare_only=True)
     review_path = output/'geometry.json'
     write_translation_review(report, recipe, review_path)
     return source, review_path

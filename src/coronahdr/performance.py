@@ -1,7 +1,18 @@
 """Conservative resource limits and lightweight stage timing."""
 from contextlib import contextmanager
 import os
-import resource
+if os.name == 'nt':
+    import psutil
+    process = psutil.Process()
+
+    def peak_memory():
+        return process.memory_info().peak_wset
+else:
+    import resource
+
+    def peak_memory():
+        return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+
 import subprocess
 import sys
 import time
@@ -9,6 +20,7 @@ import time
 
 def available_memory():
     try:
+        if os.name == "nt": return psutil.virtual_memory().available
         page = os.sysconf('SC_PAGE_SIZE')
         if sys.platform == 'darwin':
             output = subprocess.run(['vm_stat'], capture_output=True, text=True, timeout=2, check=True).stdout
@@ -23,10 +35,18 @@ def available_memory():
         return None
 
 
+def integration_rows(width, requested):
+    # Budget one eighth of free memory for RGB bands, coordinates, masks and accumulators.
+    available = available_memory()
+    if available is None:
+        return min(requested, 64)
+    return min(requested, max(32, available // (8 * width * 384)))
+
+
 def detector_workers(shape, count):
     """Bound full-frame candidate scans; unknown memory falls back to serial."""
     try:
-        memory = os.sysconf('SC_PHYS_PAGES')*os.sysconf('SC_PAGE_SIZE')
+        memory = psutil.virtual_memory().total if os.name == 'nt' else os.sysconf('SC_PHYS_PAGES')*os.sysconf('SC_PAGE_SIZE')
         available = available_memory()
         if available is None:
             return 1
@@ -42,6 +62,13 @@ def detector_workers(shape, count):
 def stage(name):
     start = time.perf_counter()
     cpu = time.process_time()
+    if os.name == 'nt':
+        try:
+            yield
+        finally:
+            print(f'PERFORMANCE {name}: wall={time.perf_counter()-start:.3f}s, '
+                  f'cpu={time.process_time()-cpu:.3f}s, process_peak_rss={peak_memory()} bytes', flush=True)
+        return
     before = resource.getrusage(resource.RUSAGE_SELF)
     try:
         yield

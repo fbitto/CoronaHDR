@@ -99,7 +99,7 @@ def save_crop(path, destinations, crop, expected_identity=None):
                 try:
                     os.link(tmp, dest)
                 except OSError as error:
-                    if error.errno not in (errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EXDEV):
+                    if error.errno not in (errno.EPERM, errno.EACCES, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EXDEV):
                         raise
                     with tmp.open('rb') as src, dest.open('xb') as dst:
                         info = os.fstat(dst.fileno())

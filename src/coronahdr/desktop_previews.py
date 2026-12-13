@@ -63,7 +63,7 @@ def render_preview(path, stretch=0, gains=None, levels=None, filter_config=None)
                 except (TypeError, ValueError):
                     metadata = {}
             try:
-                array = tifffile.memmap(path)
+                array = tifffile.memmap(path, mode='r')
             except ValueError:
                 array = tifffile.imread(path)
         if array.ndim not in (2, 3) or (array.ndim == 3 and array.shape[-1] != 3):

@@ -134,6 +134,8 @@ def run_both_folders(job_path, job):
                      output_base_name='', _shared_geometry=bool(results), _preview_main=(mode == 'aesthetic'))
         if mode == 'scientific':
             child.pop('ael_visual_review', None)
+        elif requested_alignment == 'conservative' and report.get('output', {}).get('canvas') in ('union', 'intersection'):
+            child['shared_crop'] = dict(indices=report['accepted_indices'], crop=report['output']['canvas'] == 'intersection')
         for key in ('resumed_from', 'previous_result', 'defect_detection', 'defect_selection', 'original_profile_source'):
             child.pop(key, None)
         if not shared_source and not child.get('resume_acquisition'):
@@ -205,7 +207,8 @@ def run_folders(job_path):
     indices, audit = match_profile(job['folders'], job['profile_source'], job['work'])
     saved_report = json.loads((Path(job['profile_source'])/'report.json').read_text())
     rejected = saved_report.get('rejected_frames', [])
-    if rejected and reused_registration and alignment == 'conservative' and not job.get('_shared_geometry'):
+    retryable = any(item.get('reason') != 'Reference-level radiometric disagreement' for item in rejected)
+    if retryable and reused_registration and alignment == 'conservative' and not job.get('_shared_geometry'):
         from .decisions import ask
         choice = ask(f'Saved registration excluded {len(rejected)} frames. Retry registration with larger shifts '
             'using the cached preparation? Quality checks remain enforced; a smaller shared field may be needed.',
@@ -224,7 +227,7 @@ def run_folders(job_path):
                            work_directory=str(retry/'work'), rejection_policy='exclude', decision_stage='Registration retry')
             manifest = retry.with_suffix('.json')
             manifest.write_text(json.dumps(recipe, indent=2)+'\n')
-            updated = run_manifest(manifest, retry)
+            updated = run_manifest(manifest, retry, prepare_only=True)
             review_path = retry/'geometry.json'
             write_translation_review(updated, recipe, review_path)
             job.update(profile_source=str(retry.resolve()), profile_review=str(review_path.resolve()))
@@ -280,24 +283,48 @@ def run_folders(job_path):
     reference = report.get('reference', report['recipe'].get('reference'))
     if reference not in accepted:
         raise ValueError(f'The verified reference frame {reference} is absent from the lights folder')
+    recovery = {}
+    geometry = job['profile_review']
     if alignment == 'conservative':
         from .decisions import select_qualified_frames
+        if mode == 'aesthetic' and report.get('registration', {}).get('photometric_candidates'):
+            from .aesthetic_pipeline import assess_candidates
+            with stage('aesthetic candidate validation'):
+                recovery = assess_candidates(Path(job['profile_source']), report, indices)
         reasons = {item['index']: item for item in report.get('rejected_frames', [])}
         rows = []
         for i in indices:
             rejected = reasons.get(i, {})
             diagnostic = rejected.get('diagnostic', {})
-            metric = review.get('metrics', {}).get(str(i), {})
+            check = recovery.get(str(i), {})
+            metric = review.get('metrics', {}).get(str(i), {}) or report.get('registration', {}).get('photometric_candidates', {}).get(str(i), {})
             radiometry = diagnostic or report.get('registration', {}).get('reference_radiometry', {}).get(str(i), {})
             rows.append(dict(index=i, filename=Path(report['inputs'][i]['path']).name,
                 exposure_s=report['inputs'][i]['metadata'].get('exposure_s'), reference=i == reference,
-                status='accepted' if i in accepted else 'rejected',
-                reason='Passed preparation checks' if i in accepted else rejected.get('reason', 'No qualified geometry'),
-                measurements=dict(correlation=metric.get('correlation'),
+                status='accepted' if i in accepted else 'recoverable' if check.get('qualified') else 'rejected',
+                reason='Passed preparation checks' if i in accepted else check.get('reason', rejected.get('reason', 'No qualified geometry')),
+                measurements=dict(correlation=metric.get('correlation'), matched_error=check.get('matched_error'),
+                    matched_regional_error=check.get('matched_regional_error'),
                     median_error=radiometry.get('raw_relative_error'),
                     regional_error=max(radiometry['raw_regional_relative_errors'], default=None)
                         if radiometry.get('raw_regional_relative_errors') else None)))
         accepted = select_qualified_frames(rows)
+        if recovery:
+            # Keep the original geometry immutable for scientific runs and resume.
+            from uuid import uuid4
+            review['recovery'] = recovery
+            for i in accepted:
+                record = recovery.get(str(i), {})
+                if record.get('qualified'):
+                    review['matrices_yx'][str(i)] = record['matrix_yx']
+                    review.setdefault('metrics', {})[str(i)] = report['registration']['photometric_candidates'][str(i)]
+            visual_review = job_path.parent/f'aesthetic-geometry-{uuid4().hex[:12]}.json'
+            visual_review.write_text(json.dumps(review, indent=2, allow_nan=False))
+            geometry = str(visual_review)
+        by_exposure = {row['exposure_s'] for row in rows if row['exposure_s']}
+        used = {row['exposure_s'] for row in rows if row['index'] in accepted}
+        for exposure in sorted(by_exposure - used):
+            warn(f'No selected frames at {exposure:g} s. This exposure bracket will be absent.')
         if len(accepted) < 2 and len(indices) > 1:
             raise ValueError('Select at least two qualified frames to build an HDR')
     if job.get('detect_hot_pixels'):
@@ -311,7 +338,7 @@ def run_folders(job_path):
             print('Reused completed defect handling', flush=True)
         else:
             with stage('hot-pixel detection and preparation'):
-                profile, detection = build_profile(job['profile_source'], job['profile_review'], accepted,
+                profile, detection = build_profile(job['profile_source'], geometry, accepted,
                                                   job_path.parent/'defect-profile', mode, work_directory=job['work'])
             job['original_profile_source'] = job['profile_source']
             job['profile_source'] = str(profile.resolve())
@@ -333,8 +360,11 @@ def run_folders(job_path):
         warn(f'{len(indices)-len(accepted)} frames excluded by preparation checks or user selection; see the frame review and report for reasons.')
     progress_stage(mode)
     if mode == 'aesthetic':
+        shared = job.get('shared_crop', {})
+        reuse_crop = shared.get('indices') == accepted and job.get('_shared_geometry')
         with stage('aesthetic HDR'):
-            result = build_aesthetic_hdr(job['profile_source'], job['profile_review'], job['result'], indices=accepted,
+            result = build_aesthetic_hdr(job['profile_source'], geometry, job['result'], indices=accepted,
+                **({'shared_crop': shared['crop']} if reuse_crop else {}),
                 **({'lunar_margin': job['lunar_margin_px']} if job.get('lunar_margin_px') is not None else {}),
                 work_directory=job_path.parent/'work')
     else:
@@ -353,20 +383,39 @@ def run_folders(job_path):
         with stage('scientific HDR'):
             result = run_manifest(path, job['result'])
     included = result['accepted_indices']
+    if recovery:
+        result['aesthetic_recovery'] = recovery
+        result['recovered_indices'] = [i for i in included if recovery.get(str(i), {}).get('qualified')]
     if job.get('_preview_main', True):
         preview_ready('corona', Path(job['result'])/'master.tiff')
     if set(accepted)-set(included):
         warn(f'{len(set(accepted)-set(included))} additional frames rejected by radiometric quality checks.')
     from astropy.io import fits
     import numpy as np
-    for filename, description in [('unresolved_saturation', 'pixels saturated in every eligible observation; no values invented'),
-                                  ('support', 'pixels without valid observations; consult the support mask')]:
-        with fits.open(Path(job['result'])/f'{filename}.fits', memmap=True) as hdus:
-            count = int(np.count_nonzero(hdus[0].data if filename != 'support' else hdus[0].data == 0))
-        if count:
-            warn(f'{count} {description}.')
+    folder = Path(job['result'])
+    with fits.open(folder/'support.fits', memmap=True) as hdus:
+        missing = hdus[0].data == 0
+    with fits.open(folder/'unresolved_saturation.fits', memmap=True) as hdus:
+        saturated = int(np.count_nonzero(hdus[0].data))
+    lunar = 0
+    if (folder/'lunar.fits').is_file():
+        with fits.open(folder/'lunar.fits', memmap=True) as hdus:
+            if hdus[0].data.shape != missing.shape:
+                raise ValueError('Lunar and support mask dimensions disagree')
+            lunar = int(np.count_nonzero(missing & (hdus[0].data > 0)))
+    outside = int(missing.sum()) - lunar
+    valid = 1 - (lunar + outside) / missing.size
+    result['coverage_summary'] = dict(total_pixels=missing.size, valid_fraction=valid,
+        unsupported_lunar=lunar, unsupported_outside_lunar=outside, unresolved_saturation=saturated)
+    print(f'Valid coverage {valid:.3%}; lunar-region gaps {lunar}; other gaps {outside}; '
+          f'unresolved saturation {saturated}', flush=True)
+    if saturated:
+        warn(f'{saturated} pixels saturated in every eligible observation; no values invented.')
+    if outside:
+        warn(f'{outside} pixels without valid observations outside lunar masks; consult the support mask.')
     for message in result.get('warnings', []):
-        warn(str(message))
+        if not str(message).startswith('No thermal dark correction unless'):
+            warn(str(message))
     if overrides:
         warn(f'{len(overrides)} frame(s) were included by user despite AEL-style alignment criteria; '
              'inspect coronal detail and hot-pixel handling carefully. See the geometry review for measurements.')
@@ -374,6 +423,8 @@ def run_folders(job_path):
         warn(f'AEL-style visual result uses {len(included)} of {len(indices)} selected frames. '
              'Inspect coronal detail and the lunar limb for misalignment or unsupported gaps; '
              'the alignment has no independent graph validation.')
+    print(f'Final {mode} HDR: {len(included)}/{len(indices)} frames; '
+          f'{len(result.get("recovered_indices", []))} recovered', flush=True)
     job.update(warnings=warnings, accepted_indices=included,
                rejected_indices=sorted(set(indices)-set(included)))
     job_path.write_text(json.dumps(job, indent=2)+'\n')

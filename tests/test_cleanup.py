@@ -1,4 +1,4 @@
-import fcntl
+from coronahdr.locking import lock_job
 import hashlib
 import json
 import os
@@ -59,6 +59,31 @@ def test_job_without_logs_can_be_removed_when_output_parent_is_missing(tmp_path)
     assert not root.exists()
 
 
+def test_nested_log_kept_flat(tmp_path):
+    root, output = make_job(tmp_path, 1)
+    (root/'nested').mkdir()
+    (root/'nested'/'extra.log').write_text('keep')
+    assert clean_jobs([tmp_path], [root])[str(root)]['status'] == 'removed'
+    assert (output/f'CoronaHDR_{root.name}_nested_extra.log').read_text() == 'keep'
+
+
+if os.name == 'nt':
+    def test_junction_blocks_cleanup(tmp_path):
+        import _winapi
+        root, outside = make_job(tmp_path, 1)
+        (outside/'raw').write_bytes(b'original')
+        _winapi.CreateJunction(str(outside), str(root/'linked'))
+        assert clean_jobs([tmp_path], [root])[str(root)]['status'] == 'skipped'
+        assert (outside/'raw').read_bytes() == b'original'
+
+    def test_open_cache_keeps_job_recoverable(tmp_path):
+        root, _ = make_job(tmp_path, 1)
+        with (root/'cache').open('rb'):
+            assert clean_jobs([tmp_path], [root])[str(root)]['status'] == 'skipped'
+        assert (root/'job.json').is_file()
+        assert clean_jobs([tmp_path], [root])[str(root)]['status'] == 'removed'
+
+
 def test_size_format_shows_small_jobs():
     from coronahdr.desktop_cleanup import format_size
     assert format_size(17) == '17 B'
@@ -79,7 +104,7 @@ def test_locks_dependencies_and_legacy_output_are_protected(tmp_path):
     (b/'recipe.json').write_text(json.dumps({'cache_from': str(a/'cache')}))
     assert clean_jobs([tmp_path], [a])[str(a)]['status'] == 'skipped'
     with (b/'job.lock').open('a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        lock_job(lock)
         assert clean_jobs([tmp_path], [b])[str(b)]['status'] == 'skipped'
     job = json.loads((b/'job.json').read_text())
     job.pop('publication')
@@ -165,7 +190,7 @@ def test_cleanup_sort_and_select_all_keep_job_identity(tmp_path, monkeypatch):
     monkeypatch.setattr(desktop_cleanup, 'locations', lambda: [str(tmp_path)])
     monkeypatch.setattr(desktop_cleanup.CleanupDialog, 'scan', lambda self: None)
     with (locked/'job.lock').open('a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        lock_job(lock)
         dialog = desktop_cleanup.CleanupDialog(None, str(tmp_path))
         dialog.scanned(scan_jobs([tmp_path]), None)
         assert dialog.table.horizontalHeaderItem(1).text() == 'Folder size (estimate)'
@@ -256,7 +281,7 @@ def test_folder_context_menu_targets_and_missing_location(tmp_path, monkeypatch)
     monkeypatch.setattr(desktop_cleanup, 'message_dialog', lambda *args, **kwargs: errors.append(args[2]))
     dialog.open_folder(str(output))
     dialog.open_folder(str(tmp_path/'disconnected'))
-    assert opened == [str(output)] and len(errors) == 1
+    assert [Path(name) for name in opened] == [output] and len(errors) == 1
     dialog.close()
 
 

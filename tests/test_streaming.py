@@ -63,6 +63,30 @@ def test_disk_pipeline_matches_memory_at_identity_and_subpixel(tmp_path):
     assert report['output']['origin_reference_yx'] == [0, 0]
 
 
+def test_registration_only_preserves_scientific_master_and_masks(tmp_path, monkeypatch):
+    from coronahdr import streaming
+    manifest = make_scene(tmp_path/'inputs')
+    recipe = json.loads(manifest.read_text())
+    recipe['processing'] = dict(mode='disk', tile_rows=35, registration_bin=1, canvas='reference',
+                                bridges=False, geometry_photometry=False)
+    manifest.write_text(json.dumps(recipe))
+    baseline = run_manifest(manifest, tmp_path/'direct')
+    source = tmp_path/'prepared'
+    with monkeypatch.context() as patch:
+        patch.setattr(streaming, 'accumulate_tiled', lambda *args: pytest.fail('Unexpected integration'))
+        prepared = run_manifest(manifest, source, prepare_only=True)
+    assert prepared['accepted_indices'] == baseline['accepted_indices']
+    assert not (source/'master.tiff').exists() and not (source/'master.fits').exists()
+    assert not (source/'support.fits').exists()
+    recipe['processing']['cache_from'] = str(source)
+    manifest.write_text(json.dumps(recipe))
+    result = run_manifest(manifest, tmp_path/'cached')
+    assert result['accepted_indices'] == baseline['accepted_indices']
+    for name in ('master', 'coverage', 'weight', 'support', 'lunar', 'saturation', 'contributions'):
+        np.testing.assert_array_equal(fits.getdata(tmp_path/'cached'/f'{name}.fits'),
+                                      fits.getdata(tmp_path/'direct'/f'{name}.fits'))
+
+
 def test_union_canvas_includes_translated_extents():
     from types import SimpleNamespace
     frames = [SimpleNamespace(data=np.zeros((64, 80))) for _ in range(3)]

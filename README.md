@@ -10,7 +10,7 @@ CoronaHDR is a desktop application for creating linear HDR masters from brackete
 
 ## Requirements and installation
 
-- macOS has been tested. Linux has not been qualified; Windows is not currently supported because job locking uses Unix APIs.
+- Target platforms are Windows x64 and macOS 14 or newer on Apple Silicon. Intel Macs and Linux are outside the target matrix.
 - Python **3.14.8**, [uv](https://docs.astral.sh/uv/getting-started/installation/) and enough free disk space. Temporary processing can require tens or hundreds of GB; an external drive is recommended.
 - Automatic folder processing supports one Canon CR2/CR3 or Nikon NEF/NRW acquisition. A file extension alone does not guarantee successful calibration or alignment.
 
@@ -20,6 +20,15 @@ Clone the repository, open a terminal in its folder, and run:
 uv sync --locked --python 3.14.8
 uv run coronahdr
 ```
+
+For a Windows build, install uv 0.13.15 or newer and the .NET Framework 4.x x64 compiler. Run these commands from PowerShell in the repository with an empty build destination.
+
+~~~powershell
+.\build-windows.ps1 -OutputDirectory dist\release
+uv run --locked python build-portable.py dist\release
+~~~
+
+Distribute the whole dist\release\CoronaHDR folder or the self-extracting dist\release\CoronaHDR.exe. The latter needs space in the Windows temporary directory for the extracted runtime. Windows copies legacy job results into the destination, so allow space for a second copy.
 
 If you do not already have Python 3.14.8, follow the [uv Python installation instructions](https://docs.astral.sh/uv/guides/install-python/). For command-line help, run `uv run coronahdr --help`.
 
@@ -37,6 +46,10 @@ The status bar identifies the current step. Its progress bar counts the current 
 ## Scientific and aesthetic outputs
 
 **Scientific** stacking applies strict relative-radiometry checks and excludes incompatible samples. Its values are relative camera response, not absolute calibrated radiance. **Aesthetic** stacking uses empirical brightness/background matching and smooth blending for visual use; those adjustments can change large-scale brightness and color. **Both** produces separate masters.
+
+New folder jobs prepare and register frames before integrating each requested master once. In conservative aesthetic mode, **Recoverable** frames failed strict radiometry but have two consistent registration paths and passed separate brightness matching checks. The review shows their worst-channel median and regional errors on held-out blocks. These use provisional limits of 15% overall and 20% in each quadrant. Recovered frames are unchecked by default. Inspect faint detail, gradients and colour against a run without them. Scientific mode always uses the strict selection. Older saved preparations without the candidate transforms need a fresh run for this option.
+
+After processing, choose **More > Inspect lunar coverage** to view the most recent result while its temporary masks are available. Cyan indicates some lunar masking with valid observations, blue indicates gaps inside the combined lunar masks, and orange indicates gaps outside them. The overlay uses a sampled preview. The full-resolution counts are in the log and report. Both mode displays the aesthetic overlay.
 
 Persistent hot-pixel detection is optional and does not require calibration frames. It looks for recurring isolated detector-fixed outliers in repeated exposure tiers and requires measured image displacement. Scientific mode masks confirmed defects; aesthetic mode can interpolate eligible samples. This is not a substitute for dark, bias or flat calibration, and undetected defects may remain. Missing calibration, changing sky conditions, registration errors and lunar motion can all limit a result; inspect the warnings, frame selection and masks.
 
