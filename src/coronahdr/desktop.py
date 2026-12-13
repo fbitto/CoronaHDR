@@ -1141,9 +1141,20 @@ class CoronaWindow(QMainWindow):
 
 
 def launch(source=None, review=None):
+    import os
     app = QApplication.instance() or QApplication([sys.argv[0]])
     app.setApplicationName('CoronaHDR')
     apply_theme(app)
     window = CoronaWindow(source, review)
     window.show()
+    expected = os.environ.get('CORONAHDR_SMOKE_VERSION')
+    if expected:
+        import subprocess
+        app.processEvents()
+        if not window.isVisible() or metadata.version('coronahdr') != expected:
+            raise RuntimeError('Packaged window or version check failed')
+        subprocess.run([sys.executable, '-I', '-B', '-c',
+                        'import coronahdr.desktop_jobs, rawpy, cv2, scipy, astropy.io.fits'],
+                       check=True, timeout=90)
+        QTimer.singleShot(100, window.close)
     return app.exec()
