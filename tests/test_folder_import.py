@@ -250,7 +250,7 @@ def test_recovery_keeps_scientific_geometry_and_reports_lunar_gaps(case, monkeyp
     def aesthetic(profile, review, output, indices, work_directory):
         assert '2' in json.loads(Path(review).read_text())['matrices_yx']
         Path(output).mkdir()
-        for name, array in [('support', [1, 0]), ('lunar', [0, 3]), ('unresolved_saturation', [0, 0])]:
+        for name, array in [('support', [1, 0]), ('lunar', [0, 3]), ('unresolved_saturation', [0, 1])]:
             fits.writeto(Path(output)/f'{name}.fits', np.array([array], dtype='uint8'))
         return dict(accepted_indices=indices, warnings=[])
     monkeypatch.setattr('coronahdr.aesthetic_pipeline.build_aesthetic_hdr', aesthetic)
@@ -259,6 +259,8 @@ def test_recovery_keeps_scientific_geometry_and_reports_lunar_gaps(case, monkeyp
     saved = json.loads((output/'report.json').read_text())
     assert saved['recovered_indices'] == [2]
     assert saved['coverage_summary']['unsupported_lunar'] == 1
+    assert saved['coverage_summary']['unresolved_saturation_lunar'] == 1
+    assert saved['coverage_summary']['unresolved_saturation_outside_lunar'] == 0
     assert saved['coverage_summary']['unsupported_outside_lunar'] == 0
     assert not any('without valid observations' in warning for warning in saved['warnings'])
 

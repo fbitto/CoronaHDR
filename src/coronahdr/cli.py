@@ -19,6 +19,9 @@ def main():
     run = commands.add_parser('run', help='Process a JSON recipe into a new output directory')
     run.add_argument('manifest', type=Path)
     run.add_argument('--output', required=True, type=Path)
+    audit = commands.add_parser('audit', help='Measure exposure transitions and optional split-frame detail')
+    audit.add_argument('folder', type=Path)
+    audit.add_argument('--cache', type=Path, help='Directory containing prepared_000 etc. for split-frame checks')
     aesthetic = commands.add_parser('aesthetic', help='Empirical visual-quality HDR from a prepared disk run and reviewed geometry')
     aesthetic.add_argument('source', type=Path, help='Completed run with report.json and a retained prepared cache')
     aesthetic.add_argument('--geometry-review', required=True, type=Path)
@@ -26,6 +29,7 @@ def main():
     aesthetic.add_argument('--indices', nargs='+', type=int, help='Explicit indices; default: all reliably registered frames')
     aesthetic.add_argument('--feather', type=float, default=192, help='Weight boundary taper in native pixels')
     aesthetic.add_argument('--weight-sigma', type=float, default=8, help='Gaussian sigma for weights only, in native pixels')
+    aesthetic.add_argument('--share-entry', action='store_true', help='Experimental normalized exposure shares at mask boundaries')
     aesthetic.add_argument('--lunar-margin', type=int, choices=range(-4, 5), help='Margin around the unpadded fitted Moon, in native pixels')
     aesthetic.add_argument('--work-directory', type=Path, help='New temporary working directory on any drive')
     desktop = commands.add_parser('desktop', help='Open the desktop interface (default when no command is given)')
@@ -53,10 +57,14 @@ def main():
                 result.update(requested=len(report.get('requested_indices', report['inputs'])),
                               accepted=len(report['accepted_indices']), rejected=len(report['rejected_frames']),
                               canvas_shape_yx=report['output']['shape_yx'])
+        elif args.command == 'audit':
+            from .quality import audit_stack
+            result = audit_stack(args.folder, args.cache)
         elif args.command == 'aesthetic':
             from .aesthetic_pipeline import build_aesthetic_hdr
             report = build_aesthetic_hdr(args.source, args.geometry_review, args.output,
                                          indices=args.indices, feather=args.feather, weight_sigma=args.weight_sigma,
+                                         **({'share_entry': True} if args.share_entry else {}),
                                          **({'lunar_margin': args.lunar_margin} if args.lunar_margin is not None else {}),
                                          **({'work_directory': args.work_directory} if args.work_directory is not None else {}))
             result = dict(output=str(args.output), reference=report['reference'],

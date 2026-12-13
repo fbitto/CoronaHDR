@@ -27,8 +27,8 @@ def test_geometry_cannot_silently_introduce_scale_or_nonfinite_values():
             engine.select_frames(2, 0, {'0': np.eye(3), '1': bad})
 
 
-@pytest.mark.parametrize('crop', [False, True, 'visual_preparation'])
-def test_reusable_export_rebuilds_auxiliaries_and_retains_injected_structure(tmp_path, monkeypatch, crop):
+@pytest.mark.parametrize('crop,share', [(False, False), (True, False), ('visual_preparation', False), (False, True)])
+def test_reusable_export_rebuilds_auxiliaries_and_retains_injected_structure(tmp_path, monkeypatch, crop, share):
     source, output = tmp_path/'source', tmp_path/'result'
     source.mkdir()
     preparation = source/'work'
@@ -68,7 +68,25 @@ def test_reusable_export_rebuilds_auxiliaries_and_retains_injected_structure(tmp
                                       alignment='ael_visual' if crop == 'visual_preparation' else 'reviewed')))
     monkeypatch.setattr(engine, 'load_cached_run', lambda *args: (frames, old['inputs'], {}))
     temporary = tmp_path/'temporary'/'work'
-    result = engine.build_aesthetic_hdr(source, review, output, feather=8, weight_sigma=0, work_directory=temporary)
+    result = engine.build_aesthetic_hdr(source, review, output, feather=8, weight_sigma=0,
+                                        work_directory=temporary, share_entry=share)
+    assert result['recipe']['aesthetic']['share_entry'] is share
+    assert not list(temporary.glob('entry_*.npy'))
+    if share:
+        from astropy.io import fits
+        from coronahdr.quality import audit_stack
+        np.testing.assert_array_equal(fits.getdata(output/'weight.fits'), fits.getdata(output/'support.fits'))
+        for i, frame in enumerate(frames):
+            cache = preparation/f'prepared_{i:03d}'
+            np.save(cache/'data.npy', frame.data)
+            meta = dict(frame.metadata, source_sha256=str(i))
+            (cache/'metadata.json').write_text(json.dumps(meta))
+            result['inputs'][i]['metadata'] = meta
+        (output/'report.json').write_text(json.dumps(result))
+        checks = audit_stack(output, preparation)
+        assert checks['detail']['groups'] == [[0], [1]]
+        assert checks['detail']['rings'][1]['median_correlation'] > .999
+        assert checks['seams']['maximum'] == 0
     actual = tifffile.imread(output/'master.tiff')
     valid = ~lunar
     valid[:8] = False

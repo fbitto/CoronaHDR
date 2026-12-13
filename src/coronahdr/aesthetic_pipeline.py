@@ -13,7 +13,7 @@ from coronahdr.empirical import fit_empirical_match
 from coronahdr.io import write_image
 from coronahdr.rigid import apply_points, lower_matrix
 from coronahdr.recovery import analysis_image
-from coronahdr.streaming import accumulate_tiled, cleanup_scratch, load_cached_run, mapped, release_pages, sample_band
+from coronahdr.streaming import accumulate_tiled, cleanup_scratch, coverage_summary, load_cached_run, mapped, release_pages, sample_band
 from coronahdr.performance import integration_rows, stage, peak_memory
 
 
@@ -132,7 +132,7 @@ def assess_candidates(source, report, indices):
     return results
 
 
-def build_aesthetic_hdr(source, review_path, output, *, indices=None, feather=192, weight_sigma=8, lunar_margin=None, work_directory=None, shared_crop=None):
+def build_aesthetic_hdr(source, review_path, output, *, indices=None, feather=192, weight_sigma=8, lunar_margin=None, work_directory=None, shared_crop=None, share_entry=False):
     from .lunar import apply_margin, validate_margin
     validate_margin(lunar_margin)
     if sys.version_info[:3] != (3, 14, 8):
@@ -186,12 +186,17 @@ def build_aesthetic_hdr(source, review_path, output, *, indices=None, feather=19
             frame = frames[i]
             eligible = frame.auxiliary['coverage'] & ~frame.auxiliary['lunar'] & ~frame.auxiliary['saturation']
             weights = mapped(work/f'feather_{i:03d}.npy', eligible.shape, np.float32)
-            weights[:] = feather_reliability(frame.auxiliary['soft_weight'], eligible, feather, weight_sigma)
+            entry = mapped(work/f'entry_{i:03d}.npy', eligible.shape, np.float32) if share_entry else None
+            weights[:] = feather_reliability(frame.auxiliary['soft_weight'], eligible, feather, weight_sigma, entry=entry)
             weights.flush()
             weights._mmap.close()
             weights = np.load(work/f'feather_{i:03d}.npy', mmap_mode='r')
             release_pages(frame)
             chosen.append(replace(frame, auxiliary=dict(frame.auxiliary, soft_weight=weights)))
+            if share_entry:
+                entry.flush()
+                entry._mmap.close()
+                chosen[-1].auxiliary['entry'] = np.load(work/f'entry_{i:03d}.npy', mmap_mode='r')
     del eligible
     if review.get('alignment') == 'ael_visual':
         from .streaming import output_canvas
@@ -225,14 +230,19 @@ def build_aesthetic_hdr(source, review_path, output, *, indices=None, feather=19
         xx = np.arange(shape[1])[None, :]+origin[1]
         return apply_match(values, params[index], yy, xx, domain)
     rows = integration_rows(shape[1], 96)
+    if share_entry:
+        # Budget roughly 128 MiB at 128 bytes per sample for sorting shares.
+        rows = min(rows, max(1, (128 << 20) // (128 * len(chosen) * shape[1])))
     with stage('aesthetic integration and mask export'):
-        master = accumulate_tiled(chosen, [poses[i] for i in selected], origin, shape, output, work, rows, radiance_correction=correct)
+        master = accumulate_tiled(chosen, [poses[i] for i in selected], origin, shape, output, work, rows,
+                                  radiance_correction=correct, share_entry=share_entry)
     metadata = dict(old.get('output', {}), method='aesthetic_weighted_empirical',
                     canvas=canvas, origin_reference_yx=origin.tolist(), shape_yx=list(shape),
                     qualification='Visual-quality priority; empirical response and background matching, not calibrated radiance',
                     matching='shared green-derived gain plus RGB additive planes at bin32',
                     feather_native_px=feather, weight_smoothing_sigma_native_px=weight_sigma,
-                    reference=reference_index, normalization='none', stretch='none')
+                    reference=reference_index, normalization='none', stretch='none',
+                    weight_mode='experimental_normalized_shares' if share_entry else 'feathered_reliability')
     with stage('aesthetic master export'):
         for extension in ('fits', 'tiff'):
             write_image(output/f'master.{extension}', master, metadata)
@@ -251,11 +261,11 @@ def build_aesthetic_hdr(source, review_path, output, *, indices=None, feather=19
                   registration=dict(reference=reference_index, accepted_indices=selected,
                                     transformations={str(t['index']): t for t in transforms}, geometry_source=str(review_path)),
                   excluded_indices=[i for i in range(len(old['inputs'])) if i not in selected],
-                  source_product=str(source), aesthetic_matching=diagnostics,
+                  source_product=str(source), aesthetic_matching=diagnostics, coverage_summary=coverage_summary(output),
                   recipe=dict(old['recipe'], method='aesthetic_weighted_empirical',
                               aesthetic=dict(source_run=str(source), geometry_review=str(review_path),
                                              feather_native_px=feather, weight_smoothing_sigma_native_px=weight_sigma,
-                                             work_directory=str(work)),
+                                             work_directory=str(work), share_entry=share_entry),
                               processing=dict(old['recipe'].get('processing', {}), include_indices=selected)),
                   memory=dict(old.get('memory', {}), tile_rows=rows, work_directory=str(work), process_peak_rss_native_units=peak_memory()), warnings=warnings,
                   geometry_audit=str(review_path), geometry_audit_sha256=hashlib.sha256(review_path.read_bytes()).hexdigest(),
@@ -274,7 +284,11 @@ def build_aesthetic_hdr(source, review_path, output, *, indices=None, feather=19
     master._mmap.close()
     for item in chosen:
         item.auxiliary['soft_weight']._mmap.close()
+        if share_entry:
+            item.auxiliary['entry']._mmap.close()
     cleanup_scratch(work)
     for i in selected:
         (work/f'feather_{i:03d}.npy').unlink()
+        if share_entry:
+            (work/f'entry_{i:03d}.npy').unlink()
     return result
