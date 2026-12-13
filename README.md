@@ -8,6 +8,12 @@ CoronaHDR is a desktop application for creating linear HDR masters from brackete
 
 ![CoronaHDR workspace showing an eclipse image, preview adjustments and crop controls](docs/images/main-workspace.png)
 
+## Desktop downloads
+
+Download the Windows x64 portable EXE or the Apple Silicon DMG from [GitHub Releases](https://github.com/fbitto/CoronaHDR/releases). Both include Python and the application dependencies. Compare the download with SHA256SUMS.txt before use. The Windows launcher is unsigned. The macOS app has an ad hoc signature and has not been notarized by Apple. Your operating system may block it.
+
+On macOS 14 or newer, open the disk image and drag CoronaHDR to Applications. Use the source installation below if your security policy requires it. On Windows, launch the EXE from a local drive with room for temporary extraction.
+
 ## Requirements and installation
 
 - Target platforms are Windows x64 and macOS 14 or newer on Apple Silicon. Intel Macs and Linux are outside the target matrix.
