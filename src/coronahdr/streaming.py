@@ -241,24 +241,46 @@ def output_canvas(frames, shifts, policy):
 
 
 def sample_band(array, delta, start, end, width, order=1):
+    return _band_sampler(array.shape[:2], delta, start, end, width, order)(array)
+
+
+def _band_sampler(source_shape, delta, start, end, width, order=1):
+    """Share one inverse coordinate grid across the frame, masks and weights."""
     if np.asarray(delta).shape == (3,3):
         inverse=np.linalg.inv(delta)
-        y,x=np.meshgrid(np.arange(start,end),np.arange(width),indexing='ij')
+        y,x=np.ogrid[start:end, :width]
         yy=inverse[0,0]*y+inverse[0,1]*x+inverse[0,2]
         xx=inverse[1,0]*y+inverse[1,1]*x+inverse[1,2]
     else:
-        yy, xx = np.meshgrid(np.arange(start, end)-delta[0], np.arange(width)-delta[1], indexing='ij')
+        yy = np.arange(start, end)[:, None]-delta[0]
+        xx = np.arange(width)[None, :]-delta[1]
     y0, x0 = max(0, int(np.floor(yy.min()))-1), max(0, int(np.floor(xx.min()))-1)
-    y1, x1 = min(array.shape[0], int(np.ceil(yy.max()))+2), min(array.shape[1], int(np.ceil(xx.max()))+2)
-    shape = (end-start, width, *array.shape[2:])
-    if y0 >= y1 or x0 >= x1:
-        return np.zeros(shape)
-    block = np.nan_to_num(np.asarray(array[y0:y1, x0:x1], dtype=np.float64))
-    coordinates = [yy-y0, xx-x0]
-    if array.ndim == 2:
-        return map_coordinates(block, coordinates, output=np.float64, order=order, mode='constant', cval=0, prefilter=False)
-    return np.stack([map_coordinates(block[..., c], coordinates, output=np.float64, order=order,
-                     mode='constant', cval=0, prefilter=False) for c in range(array.shape[-1])], axis=-1)
+    y1, x1 = min(source_shape[0], int(np.ceil(yy.max()))+2), min(source_shape[1], int(np.ceil(xx.max()))+2)
+    coordinates = np.empty((2, end-start, width))
+    np.subtract(yy, y0, out=coordinates[0])
+    np.subtract(xx, x0, out=coordinates[1])
+
+    def sample(array):
+        if array.shape[:2] != source_shape:
+            raise ValueError('HDR source and auxiliary dimensions differ')
+        shape = (end-start, width, *array.shape[2:])
+        if y0 >= y1 or x0 >= x1:
+            return np.zeros(shape)
+        block = array[y0:y1, x0:x1]
+        if block.dtype == np.bool_:
+            if not block.any():
+                return np.zeros(shape)
+        else:
+            block = np.nan_to_num(np.asarray(block, dtype=np.float64))
+        if array.ndim == 2:
+            return map_coordinates(block, coordinates, output=np.float64, order=order, prefilter=False)
+        result = np.empty(shape)
+        for channel in range(array.shape[2]):
+            map_coordinates(block[..., channel], coordinates, output=result[..., channel],
+                            order=order, prefilter=False)
+        return result
+
+    return sample
 
 
 def export_map(path, array, metadata, dtype='float32'):
@@ -289,16 +311,19 @@ def accumulate_tiled(frames, shifts, origin, shape, output, work, rows, radiance
                 delta=np.array(displacement,copy=True);delta[:2,2]-=origin
             else:
                 delta = np.asarray(displacement)-origin
+            sample = _band_sampler(frame.data.shape[:2], delta, start, end, shape[1])
             masks = {}
             for key in ('coverage', 'lunar', 'saturation', 'low_signal', 'defective'):
-                sampled = sample_band(frame.auxiliary[key], delta, start, end, shape[1])
+                sampled = sample(frame.auxiliary[key])
                 masks[key] = sampled >= 1-1e-9 if key == 'coverage' else sampled > 1e-9
                 counts[key] += masks[key]
             valid = masks['coverage'] & ~(masks['lunar'] | masks['saturation'] | masks['low_signal'] | masks['defective'])
             # Sample precomputed source reliability; never derive saturation from a transformed RGB value.
-            w = sample_band(frame.auxiliary['soft_weight'], delta, start, end, shape[1])
-            w = np.where(valid, w, 0)
-            values = sample_band(frame.data, delta, start, end, shape[1])/frame.scale
+            w = sample(frame.auxiliary['soft_weight'])
+            w[~valid] = 0
+            values = sample(frame.data)
+            values /= frame.scale
+            del sample
             if radiance_correction is not None:
                 values = radiance_correction(index, values, start, end)
                 if values.shape != (end-start, shape[1], *channels) or not np.isfinite(values).all():

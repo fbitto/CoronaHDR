@@ -4,9 +4,27 @@ from pathlib import Path
 import numpy as np
 import pytest
 from astropy.io import fits
+from scipy.ndimage import distance_transform_edt, gaussian_filter
 
 from coronahdr.aesthetic import apply_match, feather_reliability, fit_green_gain
 from coronahdr.streaming import CachedFrame, accumulate_tiled
+
+
+@pytest.mark.parametrize('sigma', [0, 2.5])
+def test_feather_matches_full_image_at_band_and_lunar_edges(sigma):
+    y, x = np.ogrid[:271, :193]
+    eligible = (y-129)**2 + (x-90)**2 > 42**2
+    reliability = np.random.default_rng(42).random(eligible.shape)
+    weights = reliability.copy()
+    if sigma:
+        support = gaussian_filter(eligible.astype(float), sigma, mode='constant')
+        signal = gaussian_filter(weights*eligible, sigma, mode='constant')
+        weights = np.divide(signal, support, out=np.zeros_like(support), where=support > 1e-12)
+    distance = distance_transform_edt(np.pad(eligible, 1))[1:-1, 1:-1]
+    u = np.clip(distance/64, 0, 1)
+    expected = weights*(u*u*(3-2*u))
+    actual = feather_reliability(reliability, eligible, 64, sigma)
+    np.testing.assert_array_equal(actual, expected)
 
 
 def test_recovery_uses_independent_blocks_and_checks_local_residuals():

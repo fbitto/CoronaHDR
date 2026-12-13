@@ -6,11 +6,50 @@ from astropy.io import fits
 import pytest
 from coronahdr.synthetic import make_scene, make_cfa_scene
 from coronahdr.pipeline import run_manifest, load_item
-from coronahdr.streaming import cache_input, cache_prepared, tiled_master, tiled_flat, sample_band, registration_auxiliary, output_canvas
+from coronahdr.streaming import (CachedFrame, accumulate_tiled, cache_input, cache_prepared,
+                                 tiled_master, tiled_flat, sample_band, registration_auxiliary, output_canvas)
 from coronahdr.calibration import build_master, normalize_flat
 from coronahdr.prepare import prepare_light
 from coronahdr.registration import translate
 from coronahdr.registration_graph import solve_translations, radiometry
+
+
+def test_subpixel_hdr_preserves_detail_and_mask_edges_across_bands(tmp_path):
+    """Analytic half-pixel interpolation, independent of the production sampler."""
+    y, x = np.indices((81, 57))
+    truth = np.stack((x - 30, y, x + y), axis=-1).astype(float)
+    source = 2 * (truth + [.5, .5, 1])
+    source[39, 20] += [8, 16, 32]
+    masks = {key: np.zeros(y.shape, bool) for key in ('lunar', 'saturation', 'defective', 'low_signal')}
+    masks.update(coverage=np.ones(y.shape, bool), soft_weight=np.full(y.shape, .75))
+    reference = {key: value.copy() for key, value in masks.items()}
+    reference['soft_weight'][:] = .25
+    for i, key in enumerate(('lunar', 'saturation', 'defective', 'low_signal')):
+        masks[key][39, 30 + 4*i] = True
+    reference['lunar'][40, 31] = True
+    frames = [CachedFrame(truth, dict(exposure_s=1), tmp_path, reference),
+              CachedFrame(source, dict(exposure_s=2), tmp_path, masks)]
+    pose = np.eye(3)
+    pose[:2, 2] = .5
+    work = tmp_path/'work'
+    work.mkdir()
+    master = accumulate_tiled(frames, [np.eye(3), pose], (0, 0), y.shape, tmp_path, work, 40)
+    expected = truth.copy()
+    expected[39:41, 20:22] += [.75, 1.5, 3]
+    expected[40, 31] = np.nan
+    np.testing.assert_array_equal(master, expected)
+    master._mmap.close()
+    counts = np.ones(y.shape, int)
+    counts[1:, 1:] += 1
+    for i, key in enumerate(('lunar', 'saturation', 'defective', 'low_signal')):
+        footprint = np.zeros(y.shape, int)
+        footprint[39:41, 30+4*i:32+4*i] = 1
+        counts -= footprint
+        np.testing.assert_array_equal(fits.getdata(tmp_path/f'{key}.fits'), footprint + reference[key])
+    counts[40, 31] = 0
+    np.testing.assert_array_equal(fits.getdata(tmp_path/'contributions.fits'), counts)
+    np.testing.assert_array_equal(fits.getdata(tmp_path/'support.fits'), counts > 0)
+    np.testing.assert_array_equal(fits.getdata(tmp_path/'weight.fits'), np.choose(counts, [0, .25, 1]))
 
 
 def test_sample_band_matches_shift_and_boolean_footprints():

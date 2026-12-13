@@ -221,7 +221,8 @@ def build_aesthetic_hdr(source, review_path, output, *, indices=None, feather=19
             if choice == 'Crop to shared field':
                 origin, shape, canvas = np.array(crop_origin), crop_shape, 'intersection'
     def correct(index, values, start, end):
-        yy, xx = np.meshgrid(np.arange(start, end)+origin[0], np.arange(shape[1])+origin[1], indexing='ij')
+        yy = np.arange(start, end)[:, None]+origin[0]
+        xx = np.arange(shape[1])[None, :]+origin[1]
         return apply_match(values, params[index], yy, xx, domain)
     rows = integration_rows(shape[1], 96)
     with stage('aesthetic integration and mask export'):

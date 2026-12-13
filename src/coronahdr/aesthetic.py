@@ -22,11 +22,23 @@ def feather_reliability(reliability, eligible, width=64, weight_sigma=0):
         raise ValueError('Weight smoothing must be nonnegative')
     if weight_sigma:
         support = gaussian_filter(eligible.astype(float), weight_sigma, mode='constant', cval=0)
-        reliability = np.divide(gaussian_filter(reliability*eligible, weight_sigma, mode='constant', cval=0),
-                                support, out=np.zeros_like(support), where=support > 1e-12)
-    distance = distance_transform_edt(np.pad(eligible.astype(bool), 1))[1:-1, 1:-1]
-    u = np.clip(distance/width, 0, 1)
-    return reliability*(u*u*(3-2*u))
+        smoothed = gaussian_filter(reliability*eligible, weight_sigma, mode='constant', cval=0)
+        support[support <= 1e-12] = 0
+        reliability = np.divide(smoothed, support, out=support, where=support > 0)
+        del smoothed, support
+    # Find nearest boundaries globally, then compute distances in bands to avoid
+    # SciPy's full-frame float64 coordinate differences and squared distances.
+    nearest = distance_transform_edt(np.pad(eligible, 1), return_distances=False, return_indices=True)
+    result = np.empty(eligible.shape, dtype=np.float64)
+    x = np.arange(1, eligible.shape[1]+1, dtype=float)
+    for start in range(0, len(eligible), 128):
+        end = min(start+128, len(eligible))
+        ny, nx = nearest[:, start+1:end+1, 1:-1]
+        dy = ny - np.arange(start+1, end+1, dtype=float)[:, None]
+        dx = nx - x
+        u = np.clip(np.sqrt(dy*dy + dx*dx)/width, 0, 1)
+        result[start:end] = reliability[start:end]*(u*u*(3-2*u))
+    return result
 
 
 def apply_match(values, parameters, reference_y, reference_x, domain_yx):
