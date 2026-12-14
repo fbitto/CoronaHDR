@@ -66,6 +66,22 @@ def exposure_shares(weights, entry):
     return result
 
 
+def adaptive_limb_weights(weights, entry, distance):
+    """Temper dominant shares near the limb, retaining total reliability and gaps."""
+    taper = np.clip(1 - np.abs(distance)/12, 0, 1)
+    taper = taper*taper*(3-2*taper)
+    active = taper > 0
+    result = weights.copy()
+    if active.any():
+        base = weights[:, active]
+        # Experimental exponent selected on the Nikon stack. No image smoothing.
+        shares = exposure_shares(base, entry[:, active])**0.6
+        total = shares.sum(axis=0)
+        shares *= base.sum(axis=0)/np.where(total > 0, total, 1)
+        result[:, active] = base*(1-taper[active]) + shares*taper[active]
+    return result
+
+
 def apply_match(values, parameters, reference_y, reference_x, domain_yx):
     """Apply gain plus plane in declared reference coordinates, preserving negatives."""
     p = np.asarray(parameters, dtype=float)

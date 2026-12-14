@@ -338,6 +338,8 @@ class CoronaWindow(QMainWindow):
         self.mask_action = menu.addAction('Inspect lunar coverage')
         self.mask_action.setEnabled(False)
         self.mask_action.triggered.connect(self.inspect_lunar)
+        self.seam_action = menu.addAction('Inspect exposure seams…')
+        self.seam_action.triggered.connect(self.inspect_seams)
         menu.aboutToShow.connect(lambda: [action.setEnabled(button.isEnabled()) for action, button in menu_items])
         self.more_button.setMenu(menu)
         actions_bar.addWidget(self.more_button, 1)
@@ -743,6 +745,30 @@ class CoronaWindow(QMainWindow):
             self.launch_job()
         except (OSError, ValueError, KeyError, TypeError) as error:
             self.status.setText(str(error))
+
+    def inspect_seams(self):
+        from .desktop_seams import SeamTask
+        last = getattr(self, 'mask_source', None)
+        folder = choose_directory(self, 'Choose an aesthetic result folder with frame weights',
+                                  str(last.parent) if last else self.source.text())
+        if not folder:
+            return
+        self.seam_action.setEnabled(False)
+        self.seam_action.setText('Reading exposure weights…')
+        task = SeamTask(Path(folder))
+        task.signals.finished.connect(self.seams_ready)
+        QThreadPool.globalInstance().start(task)
+
+    def seams_ready(self, images, error):
+        from .desktop_seams import SeamDialog
+        self.seam_action.setText('Inspect exposure seams…')
+        self.seam_action.setEnabled(True)
+        if error is not None:
+            self.status.setText(f'Cannot inspect seams: {error}')
+            return
+        dialog = SeamDialog(self, images)
+        dialog.exec()
+        dialog.deleteLater()
 
     def inspect_lunar(self):
         try:

@@ -29,7 +29,9 @@ def main():
     aesthetic.add_argument('--indices', nargs='+', type=int, help='Explicit indices; default: all reliably registered frames')
     aesthetic.add_argument('--feather', type=float, default=192, help='Weight boundary taper in native pixels')
     aesthetic.add_argument('--weight-sigma', type=float, default=8, help='Gaussian sigma for weights only, in native pixels')
-    aesthetic.add_argument('--share-entry', action='store_true', help='Experimental normalized exposure shares at mask boundaries')
+    weighting = aesthetic.add_mutually_exclusive_group()
+    weighting.add_argument('--share-entry', action='store_true', help='Experimental normalized exposure shares at mask boundaries')
+    weighting.add_argument('--adaptive-limb', action='store_true', help='Experimental share adjustment within 12 pixels of the reference limb')
     aesthetic.add_argument('--lunar-margin', type=int, choices=range(-4, 5), help='Margin around the unpadded fitted Moon, in native pixels')
     aesthetic.add_argument('--work-directory', type=Path, help='New temporary working directory on any drive')
     desktop = commands.add_parser('desktop', help='Open the desktop interface (default when no command is given)')
@@ -65,6 +67,7 @@ def main():
             report = build_aesthetic_hdr(args.source, args.geometry_review, args.output,
                                          indices=args.indices, feather=args.feather, weight_sigma=args.weight_sigma,
                                          **({'share_entry': True} if args.share_entry else {}),
+                                         **({'adaptive_limb': True} if args.adaptive_limb else {}),
                                          **({'lunar_margin': args.lunar_margin} if args.lunar_margin is not None else {}),
                                          **({'work_directory': args.work_directory} if args.work_directory is not None else {}))
             result = dict(output=str(args.output), reference=report['reference'],
