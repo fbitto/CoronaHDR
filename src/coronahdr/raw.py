@@ -8,6 +8,7 @@ import tifffile
 from .sensor import BAYER_PATTERNS, PHASES, phase_tile
 
 RAW_EXTENSIONS = {'.cr2', '.cr3', '.nef', '.nrw', '.arw', '.dng', '.raf', '.orf', '.rw2', '.pef', '.srw', '.raw'}
+FOLDER_RAW_EXTENSIONS = {'Canon': ('.cr2', '.cr3'), 'Nikon': ('.nef', '.nrw'), 'Sony': ('.arw',)}
 
 
 def cr3_exif(path):
@@ -83,8 +84,10 @@ def camera_exif(path):
                 metadata[field] = float(value[0]/value[1] if isinstance(value, tuple) else value)
         if 'ISOSpeedRatings' in source:
             metadata['iso'] = float(source['ISOSpeedRatings'])
-        if 'Model' in source and 'BodySerialNumber' in source:
-            metadata['sensor_id'] = f"{source['Model']} serial {source['BodySerialNumber']}"
+        serial = str(source.get('BodySerialNumber') or '').strip(' \t\r\n\0')
+        model = (source.get('Model') or '').strip()
+        if model and serial:
+            metadata['sensor_id'] = f'{model} serial {serial}'
         return metadata
     except (OSError, ValueError, KeyError, ZeroDivisionError, struct.error) as error:
         return dict(gain=None, gain_status='unknown; not a measured electron conversion gain',

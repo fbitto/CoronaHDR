@@ -4,7 +4,7 @@ import json
 import os
 from pathlib import Path
 
-from .raw import RAW_EXTENSIONS
+from .raw import FOLDER_RAW_EXTENSIONS, RAW_EXTENSIONS
 from .performance import stage
 from .work_paths import work_exclusion_root
 
@@ -66,8 +66,8 @@ def match_profile(folders, source, work):
     for role in ROLES:
         paths = discover(folders[role], work) if folders.get(role) else []
         family = report.get('recipe', {}).get('camera_family')
-        if family in ('Canon', 'Nikon'):
-            extensions = ('.cr2', '.cr3') if family == 'Canon' else ('.nef', '.nrw')
+        if family in FOLDER_RAW_EXTENSIONS:
+            extensions = FOLDER_RAW_EXTENSIONS[family]
             paths = [p for p in paths if p.suffix.lower() in extensions]
         if role == 'light' and not paths:
             raise ValueError('The lights folder contains no supported images')
@@ -206,6 +206,9 @@ def run_folders(job_path):
         job_path.write_text(json.dumps(job, indent=2)+'\n')
     indices, audit = match_profile(job['folders'], job['profile_source'], job['work'])
     saved_report = json.loads((Path(job['profile_source'])/'report.json').read_text())
+    identity_warning = saved_report.get('recipe', {}).get('camera_identity_warning')
+    if identity_warning:
+        warn(identity_warning)
     rejected = saved_report.get('rejected_frames', [])
     retryable = any(item.get('reason') != 'Reference-level radiometric disagreement' for item in rejected)
     if retryable and reused_registration and alignment == 'conservative' and not job.get('_shared_geometry'):
@@ -299,15 +302,21 @@ def run_folders(job_path):
             check = recovery.get(str(i), {})
             metric = review.get('metrics', {}).get(str(i), {}) or report.get('registration', {}).get('photometric_candidates', {}).get(str(i), {})
             radiometry = diagnostic or report.get('registration', {}).get('reference_radiometry', {}).get(str(i), {})
+            median_error = radiometry.get('raw_relative_error')
+            regional_error = max(radiometry.get('raw_regional_relative_errors') or [], default=None)
+            reason = rejected.get('reason', 'No qualified geometry')
+            if i in accepted:
+                reason = 'Passed preparation checks'
+                disagreement = max((value for value in (median_error, regional_error) if value is not None), default=0.)
+                if disagreement >= .08:
+                    reason = f'{disagreement:.1%} brightness disagreement with reference. Check for haze or inconsistent exposure.'
             rows.append(dict(index=i, filename=Path(report['inputs'][i]['path']).name,
                 exposure_s=report['inputs'][i]['metadata'].get('exposure_s'), reference=i == reference,
                 status='accepted' if i in accepted else 'recoverable' if check.get('qualified') else 'rejected',
-                reason='Passed preparation checks' if i in accepted else check.get('reason', rejected.get('reason', 'No qualified geometry')),
+                reason=reason if i in accepted else check.get("reason", reason),
                 measurements=dict(correlation=metric.get('correlation'), matched_error=check.get('matched_error'),
                     matched_regional_error=check.get('matched_regional_error'),
-                    median_error=radiometry.get('raw_relative_error'),
-                    regional_error=max(radiometry['raw_regional_relative_errors'], default=None)
-                        if radiometry.get('raw_regional_relative_errors') else None)))
+                    median_error=median_error, regional_error=regional_error)))
         accepted = select_qualified_frames(rows)
         if recovery:
             # Keep the original geometry immutable for scientific runs and resume.

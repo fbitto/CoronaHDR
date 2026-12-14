@@ -5,7 +5,7 @@ from ._ael_filters.filterbank import make_filter
 from ._ael_filters.geometry import EclipseGeometry
 
 
-def filter_layers(image, coverage, moon, sun, margin):
+def filter_layers(image, coverage, moon, sun, margin, *, protected_achf=None):
     """Calculate AEL layers without treating missing or lunar pixels as observations."""
     image = np.asarray(image, dtype=np.float32)
     if image.ndim == 2:
@@ -27,7 +27,11 @@ def filter_layers(image, coverage, moon, sun, margin):
         raise ValueError('No observed corona remains outside the lunar exclusion')
     layers = []
     for name, opacity in (('nrgf', .39), ('wow_edge_aware', .20), ('achf_iso_04', .08)):
-        layer, mode, _ = make_filter(name, lum, valid, geometry)
+        if name == 'achf_iso_04' and protected_achf is not None:
+            clean, support = protected_achf
+            layer, mode, _ = make_filter(name, clean, valid & support, geometry, edges='unbiased')
+        else:
+            layer, mode, _ = make_filter(name, lum, valid, geometry)
         layers.append((layer, mode, opacity))
     return valid, layers
 
@@ -170,7 +174,14 @@ def job_filter_context(path, temporary=None, _seen=None):
             else:
                 mx, my, mr = ref_disk
             margin = 0.
-            matrices = {row['index']: np.asarray(row['matrix_yx']) for row in report['transformations']}
+            matrices = {}
+            for row in report['transformations']:
+                if 'matrix_yx' in row:
+                    matrices[row['index']] = np.asarray(row['matrix_yx'])
+                elif 'shift_dy_dx' in row:
+                    matrix = np.eye(3)
+                    matrix[:2, 2] = row['shift_dy_dx']
+                    matrices[row['index']] = matrix
             for index in report['accepted_indices']:
                 disk = fitted_disk(report['inputs'][index]['metadata'])
                 if disk is None or index not in matrices or ref_disk is None:
@@ -265,7 +276,7 @@ def outer_contrast(image, coverage, context):
     return layer
 
 
-def image_filter_layers(image, context, max_side=None):
+def image_filter_layers(image, context, max_side=None, *, diagnostics=None, mask_only=False):
     """Calculate layers at native size, or a reduced size for responsive inspection."""
     import cv2
     from astropy.io import fits
@@ -298,6 +309,30 @@ def image_filter_layers(image, context, max_side=None):
             coverage = coverage[oy:oy+height, ox:ox+width]
         if coverage.shape != (height, width):
             raise ValueError('Coverage map does not match the image canvas')
+        protected = None
+        if context.get('protect_achf'):
+            from ._ael_filters.zones import inner_zones
+            if hdus is None and 'coverage_bits' not in context:
+                raise ValueError('Prominence protection requires saved geometric coverage')
+            if image.ndim != 3 or image.shape[-1] != 3:
+                raise ValueError('Prominence protection requires a linear RGB master')
+            moon, sun = context['moon'], context['sun']
+            native_geometry = EclipseGeometry((height, width), sun_xy=tuple(sun[:2]), sun_radius_px=sun[2],
+                                              moon_xy=tuple(moon[:2]), moon_radius_px=moon[2])
+            rgb = np.asarray(image, dtype=np.float32)
+            luminance = (rgb[..., 0] + 2*rgb[..., 1] + rgb[..., 2])/4
+            observed = (np.isfinite(rgb).all(axis=-1) & (luminance > 0) & (coverage >= .5*context['count'])
+                        & ~native_geometry.moon_mask(context['margin']))
+            zones = inner_zones(rgb, observed, native_geometry, return_clean=not mask_only)
+            native_support = zones.support(observed)
+            if diagnostics is not None:
+                diagnostics.update(mask=observed & ~native_support, warnings=tuple(zones.info['warnings']))
+            if mask_only:
+                return
+            clean = zones.clean
+            clean_luminance = (clean[..., 0] + 2*clean[..., 1] + clean[..., 2])/4
+            protected = (clean_luminance, native_support)
+            del zones, clean, luminance
         factor = min(1., max_side/max(height, width)) if max_side else 1.
         if factor < 1:
             size = (max(1, round(width*factor)), max(1, round(height*factor)))
@@ -306,12 +341,16 @@ def image_filter_layers(image, context, max_side=None):
             work = cv2.resize(np.asarray(image, dtype=np.float32), size, interpolation=cv2.INTER_NEAREST)
             native_coverage = coverage.astype(coverage.dtype.newbyteorder('='), copy=False)
             cov = cv2.resize(native_coverage, size, interpolation=cv2.INTER_NEAREST)
+            if protected is not None:
+                protected = (cv2.resize(clean_luminance, size, interpolation=cv2.INTER_NEAREST),
+                             cv2.resize(native_support.astype('u1'), size, interpolation=cv2.INTER_NEAREST).astype(bool))
         else:
             work, cov = image, coverage
         geometry = []
         for disk in (context['moon'], context['sun']):
             geometry.append(((disk[0]+.5)*factor-.5, (disk[1]+.5)*factor-.5, disk[2]*factor))
-        valid, layers = filter_layers(work, cov/context['count'], *geometry, context['margin']*factor)
+        valid, layers = filter_layers(work, cov/context['count'], *geometry, context['margin']*factor,
+                                      protected_achf=protected)
         if factor < 1:
             valid = cv2.resize(valid.astype('u1'), (width, height), interpolation=cv2.INTER_NEAREST).astype(bool)
             y, x = np.ogrid[:height, :width]
@@ -319,6 +358,9 @@ def image_filter_layers(image, context, max_side=None):
             valid &= (coverage >= .5*context['count']) & ((x-mx)**2+(y-my)**2 > (radius+context['margin'])**2)
             layers = [(cv2.resize(np.nan_to_num(layer, nan=.5), (width, height), interpolation=cv2.INTER_LINEAR), mode, opacity)
                       for layer, mode, opacity in layers]
+            if protected is not None:
+                layer, mode, opacity = layers[-1]
+                layer[~native_support] = np.nan
         if context.get('outer_corona'):
             layers.append((outer_contrast(image, coverage, context), 'overlay', .45))
         return valid, layers

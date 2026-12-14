@@ -28,8 +28,18 @@ LARSON_SEKANINA = {'larson_sekanina_1': 1.0, 'larson_sekanina_0.4': 0.4}     # �
 ALIASES = {'wow_bilateral': 'wow_edge_aware'}           # the name of the edge-aware WOW up to 1.3.4
 
 
-def radial_log_residual(luminance, valid, geometry):
+# From Agentic Eclipse Library 2935428.
+def radial_log_residual(luminance, valid, geometry, *, partial_annuli='observed', whole_share=.90, cells=180):
     """Subtract a smooth cubic spline in ln r BEFORE isotropic high-pass.
+
+    ``partial_annuli='chain'`` (since 1.5.0): the medians of the annuli that a hole (the Moon, a protected core) cuts
+    depend on which sectors the hole hides; the curve followed them with its knots at 1.03 and 1.06 R☉ and rippled over
+    the next stretches — rings around the Sun that a whitening layer amplifies. With ``'chain'`` the step from one cut
+    annulus to the next is the median, over the 2° angular cells both have, of the difference of their cell medians,
+    (wider cells on a small image, so that each holds eight pixels or more),
+    and the steps are summed inwards from the first annulus with ``whole_share`` of its pixels or more. The same
+    smooth curve with the same knots; the residual stays flat up to the limb. If no annulus is that whole, the
+    medians are used as observed and the result says so.
 
     Ring medians are observations for a smooth fit, never a stepwise image to
     subtract. An off-centre Moon or a rectangular boundary cannot introduce a
@@ -55,6 +65,32 @@ def radial_log_residual(luminance, valid, geometry):
     # where only a small angular fraction of an annulus is observed.
     lr_values=np.log(r[m].astype(np.float64))[order]
     lr=np.array([np.mean(lr_values[cuts[i]:cuts[i+1]]) for i in bins])
+    chain=None
+    if partial_annuli not in ('observed','chain'): raise ValueError("partial_annuli must be 'observed' or 'chain'")
+    if partial_annuli=='chain':
+        cov=cnt/(2*np.pi*(np.arange(len(cnt))+.5)); whole=np.flatnonzero((cov>=whole_share)&(cnt>=12))
+        if not len(whole):
+            chain=dict(chained_annuli=0,note=f'no annulus holds {whole_share:.0%} of its pixels: medians as observed')
+        else:
+            first=int(whole[0]); lv=np.log(a[m]); yy,xx=np.nonzero(m); inner=ri<=first+1
+            cells=int(np.clip(2*np.pi*first/8,24,cells))     # at least eight pixels per cell on the first whole annulus
+            ci=((np.arctan2(yy[inner]-geometry.sun_xy[1],xx[inner]-geometry.sun_xy[0])+np.pi)/(2*np.pi)*cells).astype(int)%cells
+            k0=int(ri[inner].min()); nk=first+2-k0; key=(ri[inner]-k0)*cells+ci
+            o=np.lexsort((lv[inner],key)); n=np.bincount(key,minlength=nk*cells); ini=np.r_[0,np.cumsum(n)][:-1]
+            vs=lv[inner][o]; cmed=np.full(nk*cells,np.nan); good=n>=4; cmed[good]=vs[(ini+n//2)[good]]; cmed=cmed.reshape(nk,cells)
+            cad=np.full(nk,np.nan); cad[first-k0]=med[bins==first][0]; chained=0
+            for k in range(first-1,k0-1,-1):
+                com=np.isfinite(cmed[k-k0])&np.isfinite(cmed[k+1-k0])
+                if com.sum()<5: break
+                cad[k-k0]=cad[k+1-k0]-np.median(cmed[k+1-k0][com]-cmed[k-k0][com]); chained+=1
+            use=np.ones(len(bins),bool)
+            for i,b in enumerate(bins):
+                if b<first:
+                    if b>=k0 and np.isfinite(cad[b-k0]): med[i]=cad[b-k0]
+                    else: use[i]=False
+            bins,med,lr=bins[use],med[use],lr[use]
+            if len(bins)<8: raise ValueError('radial spline needs at least eight populated annuli')
+            chain=dict(first_whole_annulus_px=first,chained_annuli=chained,first_annulus_px=int(bins[0]))
     candidates=np.log(geometry.sun_radius_px*np.array([1.03,1.06,1.10,1.15,1.22,1.32,1.45,1.65,1.95,2.4,3,3.8,4.8,6]))
     knots=[v for v in candidates if lr[3]<v<lr[-4]]
     # Avoid overparameterised/singular splines on small images, preserving a
@@ -71,19 +107,25 @@ def radial_log_residual(luminance, valid, geometry):
     out=np.where(m,ln-profile,np.nan).astype(np.float32)
     return out,dict(method='cubic spline in ln r fitted to annular log-luminance medians',
                     knots_rsun=(np.exp(knots)/geometry.sun_radius_px).tolist(),
-                    annuli=len(bins),fit_rms=float(np.sqrt(np.mean((med-fit(lr))**2))))
+                    annuli=len(bins),fit_rms=float(np.sqrt(np.mean((med-fit(lr))**2))),
+                    **({} if chain is None else dict(partial_annuli='chain',**chain)))
 
 
-def achf_isotropic(luminance, valid, geometry, *, sigmas=(1,2,4,8,16), outer_sigma=1.5):
-    residual, info=radial_log_residual(luminance,valid,geometry)
-    m=np.isfinite(residual)
+# From Agentic Eclipse Library 2935428.
+def achf_isotropic(luminance, valid, geometry, *, sigmas=(1,2,4,8,16), outer_sigma=1.5, edges='classic'):
+    """Isotropic ACHF: mean over ``sigmas`` of (residual − its Gaussian mean), then a light ``outer_sigma`` blur.
+    ``edges='unbiased'`` (since 1.5.0): the radial profile in chain and every mean by local fit of order 2, so that
+    the layer leaves no dark band along the limb (false-hole gate, 3–6 px: 3.0 spreads of the layer before, 0.59)."""
+    if edges not in ('classic', 'unbiased'): raise ValueError("edges must be 'classic' or 'unbiased'")
+    residual, info=radial_log_residual(luminance,valid,geometry,partial_annuli='chain' if edges=='unbiased' else 'observed')
+    m=np.isfinite(residual); mean=F.normalized_gaussian if edges=='classic' else F.normalized_gaussian_fit
     detail=np.zeros(residual.shape,np.float32)
     for s in sigmas:
-        detail += (residual-F.normalized_gaussian(residual,m,s,min_support=.01))/len(sigmas)
+        detail += (residual-mean(residual,m,s,min_support=.01))/len(sigmas)
     if outer_sigma:
-        detail=F.normalized_gaussian(detail,m,outer_sigma,min_support=.01)
+        detail=mean(detail,m,outer_sigma,min_support=.01)
     detail[~m]=np.nan
-    return detail,dict(**info,sigmas_px=list(sigmas),outer_sigma_px=outer_sigma)
+    return detail,dict(**info,sigmas_px=list(sigmas),outer_sigma_px=outer_sigma,edges=edges)
 
 
 def radial_rank(img, valid, geometry, sector_deg=None, bin_px=2):
@@ -457,7 +499,7 @@ def swap_layer(luminance,valid,geometry):
                            below_0_5=float((u[good]<.5).mean()),above_2_0=float((u[good]>2.).mean()))
 
 
-def make_filter(name,luminance,valid,geometry,*,upsilon_curve=None,achf_display='rings',nafe_sigma=None,exclude=None):
+def make_filter(name,luminance,valid,geometry,*,upsilon_curve=None,achf_display='rings',edges='classic',nafe_sigma=None,exclude=None):
     """Return (display layer in [0,1], blend mode, effective parameters).
 
     ``upsilon_curve`` (since 1.3.2): ``(low, high)`` exponents of the Upsilon curve of Gilly & Cranmer (2025) to
@@ -513,7 +555,7 @@ def make_filter(name,luminance,valid,geometry,*,upsilon_curve=None,achf_display=
                                       'contrast as a 15 % one, and Upsilon tempers both tails (docs/PAPER_AND_LIBRARY.md)')
     if name in ISO:
         sigmas,outer=ISO[name]
-        q,info=achf_isotropic(a,m,geometry,sigmas=sigmas,outer_sigma=outer)
+        q,info=achf_isotropic(a,m,geometry,sigmas=sigmas,outer_sigma=outer,edges=edges)
     elif name.startswith('achf_angular'):
         sr=4 if name.endswith('4') else 8 if name.endswith('8') else 0
         q=F.tangential_highpass(np.log(np.maximum(a,1e-30)),m,geometry,sigma_deg=1)

@@ -163,3 +163,15 @@ def test_resume_completed_pair_with_new_name_reuses_staged_results(tmp_path, mon
     assert (destination/'New_scientific.fits').read_bytes() == b'scientific-fits'
     assert (destination/'New_aesthetic.tiff').read_bytes() == b'aesthetic-tiff'
     assert existing.read_bytes() == b'keep'
+
+
+def test_resume_checks_raw_folders_before_new_attempt(tmp_path, monkeypatch):
+    path, job = folder_job(tmp_path, monkeypatch)
+    lights = Path(job['folders']['light'])
+    (lights/'.DS_Store').touch()
+    (lights/'exports').mkdir()
+    with pytest.raises(ValueError, match='exports'):
+        resume_folder_job(path)
+    assert json.loads(path.read_text()) == job
+    (lights/'exports').rmdir()
+    assert resume_folder_job(path)[0].is_file()

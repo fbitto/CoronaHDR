@@ -32,7 +32,8 @@ def main():
     weighting = aesthetic.add_mutually_exclusive_group()
     weighting.add_argument('--share-entry', action='store_true', help='Experimental normalized exposure shares at mask boundaries')
     weighting.add_argument('--adaptive-limb', action='store_true', help='Experimental share adjustment within 12 pixels of the reference limb')
-    aesthetic.add_argument('--lunar-margin', type=int, choices=range(-4, 5), help='Margin around the unpadded fitted Moon, in native pixels')
+    aesthetic.add_argument('--lunar-margin', type=int, choices=range(-4, 5), default=0,
+                           help='Margin around the unpadded fitted Moon, in native pixels (default: 0)')
     aesthetic.add_argument('--work-directory', type=Path, help='New temporary working directory on any drive')
     desktop = commands.add_parser('desktop', help='Open the desktop interface (default when no command is given)')
     desktop.add_argument('--source', type=Path)
@@ -68,7 +69,7 @@ def main():
                                          indices=args.indices, feather=args.feather, weight_sigma=args.weight_sigma,
                                          **({'share_entry': True} if args.share_entry else {}),
                                          **({'adaptive_limb': True} if args.adaptive_limb else {}),
-                                         **({'lunar_margin': args.lunar_margin} if args.lunar_margin is not None else {}),
+                                         lunar_margin=args.lunar_margin,
                                          **({'work_directory': args.work_directory} if args.work_directory is not None else {}))
             result = dict(output=str(args.output), reference=report['reference'],
                           accepted=len(report['accepted_indices']), geometry_rejected=len(report['rejected_frames']),

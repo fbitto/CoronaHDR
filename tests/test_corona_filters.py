@@ -4,6 +4,31 @@ import pytest
 from coronahdr.corona_filters import blend_layers, filter_layers
 
 
+def test_nrgf_cut_annuli_do_not_bias_whole_outer_annuli():
+    from coronahdr._ael_filters.geometry import EclipseGeometry
+    from coronahdr._ael_filters.radial import continuous_nrgf
+
+    y, x = np.indices((384, 384)) - 192
+    radius = np.hypot(x, y)
+    angle = np.arctan2(y, x)
+    image = ((1 + .25*np.cos(angle) + .1*np.cos(5*angle))/(1 + radius/30)**2).astype('f4')
+    geometry = EclipseGeometry(image.shape, sun_xy=(192, 192), sun_radius_px=80,
+                               moon_xy=(224, 192), moon_radius_px=80)
+    valid = ~geometry.moon_mask()
+    observed = continuous_nrgf(image, valid, geometry, bin_px=4)
+    chained = continuous_nrgf(image, valid, geometry, bin_px=4, partial_annuli='chain')
+    outer = (radius >= 132) & (radius < 176)
+    assert np.isfinite(observed[outer]).all()
+    # Spline interpolation can carry a small residual difference between annular nodes.
+    np.testing.assert_allclose(chained[outer], observed[outer], rtol=0, atol=3e-5)
+    assert np.isnan(chained[~valid]).all()
+    complete = (radius >= 116) & (radius < 176)
+    np.testing.assert_array_equal(
+        continuous_nrgf(image, complete, geometry, bin_px=4, partial_annuli='chain'),
+        continuous_nrgf(image, complete, geometry, bin_px=4),
+    )
+
+
 def test_layers_preserve_missing_lunar_and_uncovered_pixels():
     y, x = np.indices((192, 192))
     radius = np.hypot(x-96, y-96)
@@ -27,6 +52,51 @@ def test_rejects_invalid_coverage_and_geometry():
         filter_layers(image, np.ones((4, 4)), (4, 4, 2), (4, 4, 2), 1)
     with pytest.raises(ValueError, match='margin'):
         filter_layers(image, np.ones((8, 8)), (4, 4, 2), (4, 4, 2), -1)
+
+
+def test_experimental_achf_keeps_native_protection_in_reduced_preview(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from astropy.io import fits
+    from coronahdr._ael_filters import zones
+    from coronahdr.corona_filters import image_filter_layers
+
+    y, x = np.indices((192, 192))
+    radius = np.hypot(x-96, y-96)
+    rgb = np.repeat(((1+.1*np.sin(x/7)*np.cos(y/11))/(1+radius))[..., None], 3, axis=-1).astype('f4')
+    coverage = tmp_path/'coverage.fits'
+    fits.PrimaryHDU(np.ones(radius.shape, dtype='u1')).writeto(coverage)
+    context = dict(coverage=str(coverage), count=1, moon=(96, 96, 25), sun=(96, 96, 25),
+                   margin=4, protect_achf=True)
+    protected = (97, 129)
+
+    def make_zones(image, observed, geometry, *, return_clean):
+        assert image.shape == rgb.shape and observed[protected]
+        assert geometry.shape == radius.shape
+        support = observed.copy()
+        support[protected] = False
+        return SimpleNamespace(clean=image if return_clean else None, support=lambda valid: support,
+                               info={'warnings': ['Review the limb']})
+
+    monkeypatch.setattr(zones, 'inner_zones', make_zones)
+    native = {}
+    assert image_filter_layers(rgb, context, diagnostics=native, mask_only=True) is None
+    for limit in (None, 96):
+        diagnostics = {}
+        valid, layers = image_filter_layers(rgb, context, max_side=limit, diagnostics=diagnostics)
+        assert diagnostics['mask'].sum() == 1 and diagnostics['mask'][protected]
+        np.testing.assert_array_equal(diagnostics['mask'], native['mask'])
+        assert diagnostics['warnings'] == ('Review the limb',)
+        assert valid[protected]
+        assert np.isnan(layers[-1][0][protected])
+        assert np.isfinite(layers[-1][0][97, 131])
+        _, classic = image_filter_layers(rgb, dict(context, protect_achf=False), max_side=limit)
+        for (layer, _, _), (baseline, _, _) in zip(layers[:2], classic[:2]):
+            np.testing.assert_array_equal(layer, baseline)
+
+    with pytest.raises(ValueError, match='saved geometric coverage'):
+        image_filter_layers(rgb, dict(context, coverage=None))
+    with pytest.raises(ValueError, match='linear RGB'):
+        image_filter_layers(rgb[..., 0], context)
 
 
 @pytest.mark.parametrize('outer', [False, True])
@@ -82,7 +152,11 @@ def test_outer_contrast_preserves_inner_disk_and_rejects_missing_neighbors():
     np.testing.assert_array_equal(protected, outer_contrast(streamer, coverage, context))
 
 
-def test_context_requires_verified_master_and_lunar_coverage(tmp_path):
+@pytest.mark.parametrize('transform', [
+    dict(matrix_yx=[[1, 0, 0], [0, 1, 0], [0, 0, 1]]),
+    dict(shift_dy_dx=[0, 0]),
+])
+def test_context_requires_verified_master_and_lunar_coverage(tmp_path, transform):
     import hashlib
     import json
     import tifffile
@@ -98,7 +172,7 @@ def test_context_requires_verified_master_and_lunar_coverage(tmp_path):
     fits.PrimaryHDU(np.ones((40, 40), dtype='u1')).writeto(result/'coverage.fits')
     report = dict(reference=0, inputs=[dict(metadata=dict(lunar_disk=[20, 20, 5]))],
                   output=dict(origin_reference_yx=[0, 0]), accepted_indices=[0],
-                  transformations=[dict(index=0, matrix_yx=np.eye(3).tolist())])
+                  transformations=[dict(index=0, **transform)])
     (result/'report.json').write_text(json.dumps(report))
     job = dict(destination=str(destination), result=str(result),
                published_files={master.name: hashlib.sha256(master.read_bytes()).hexdigest()})

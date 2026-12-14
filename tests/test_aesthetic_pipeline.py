@@ -105,14 +105,15 @@ def test_reusable_export_rebuilds_auxiliaries_and_retains_injected_structure(tmp
         engine.build_aesthetic_hdr(source, review, output)
 
 
-def test_cli_routes_aesthetic_to_the_shared_engine(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize('flags, margin', [([], 0), (['--lunar-margin', '-2'], -2)])
+def test_cli_routes_aesthetic_to_the_shared_engine(tmp_path, monkeypatch, capsys, flags, margin):
     from coronahdr.cli import main
     import sys
     def run(source, review, output, **kwargs):
-        assert kwargs == dict(indices=[0, 1], feather=192, weight_sigma=8, lunar_margin=-2)
+        assert kwargs == dict(indices=[0, 1], feather=192, weight_sigma=8, lunar_margin=margin)
         return dict(reference=1, accepted_indices=[0, 1], rejected_frames=[], output=dict(qualification='empirical'))
     monkeypatch.setattr(engine, 'build_aesthetic_hdr', run)
     monkeypatch.setattr(sys, 'argv', ['coronahdr', 'aesthetic', str(tmp_path), '--geometry-review', 'review.json',
-                                     '--output', str(tmp_path/'out'), '--indices', '0', '1', '--lunar-margin', '-2'])
+                                     '--output', str(tmp_path/'out'), '--indices', '0', '1', *flags])
     main()
     assert json.loads(capsys.readouterr().out)['accepted'] == 2

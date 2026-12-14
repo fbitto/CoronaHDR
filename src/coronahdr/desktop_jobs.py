@@ -171,11 +171,27 @@ def validate_folder_targets(destination, mode, base, *, standalone=False, output
             raise ValueError(f'Output already contains {name}; existing files are never replaced')
 
 
-def create_folder_job(folders, *, mode='aesthetic', bias_fallback=False, save_intermediates=(), detect_hot_pixels=False, lunar_margin=None, temporary=None, destination=None, base_name='', alignment='conservative', output_format='both'):
+def validate_raw_folders(folders):
+    from .raw import FOLDER_RAW_EXTENSIONS
+    supported = {suffix for extensions in FOLDER_RAW_EXTENSIONS.values() for suffix in extensions}
+    for role, folder in folders.items():
+        if not folder:
+            continue
+        for item in Path(folder).iterdir():
+            if not item.is_symlink() and item.is_file():
+                if item.name == '.DS_Store' or item.suffix.lower() in supported:
+                    continue
+            label = 'Lights' if role == 'light' else role.replace('_', ' ').title()
+            raise ValueError(f'Processing cannot start. {label} contains “{item.name}”. '
+                             'Choose a folder containing only original RAW images and no subfolders.')
+
+
+def create_folder_job(folders, *, mode='aesthetic', bias_fallback=False, save_intermediates=(), detect_hot_pixels=False, lunar_margin=0, temporary=None, destination=None, base_name='', alignment='conservative', output_format='both'):
     from .lunar import validate_margin
     from .work_paths import default_work_directory, work_exclusion_root
     validate_margin(lunar_margin)
     from .folder_import import ROLES, discover
+    from .raw import FOLDER_RAW_EXTENSIONS
     artifacts = Path(__file__).resolve().parents[2]/'artifacts'
     if not folders.get('light'):
         raise ValueError('Select the lights folder')
@@ -201,14 +217,13 @@ def create_folder_job(folders, *, mode='aesthetic', bias_fallback=False, save_in
     for role, folder in folders.items():
         if role not in ROLES or (folder and not Path(folder).is_dir()):
             raise ValueError(f'Invalid {role} folder: {folder}')
+    validate_raw_folders(folders)
     raw_files = discover(folders['light'], work_exclusion_root(artifacts))
     extensions = {p.suffix.lower() for p in raw_files}
-    if extensions and extensions <= {'.cr2', '.cr3'}:
-        family = 'Canon'
-    elif extensions and extensions <= {'.nef', '.nrw'}:
-        family = 'Nikon'
-    else:
-        raise ValueError('Automatic folder preparation requires a single Canon or Nikon RAW acquisition')
+    family = next((name for name, suffixes in FOLDER_RAW_EXTENSIONS.items()
+                   if extensions and extensions.issubset(suffixes)), None)
+    if family is None:
+        raise ValueError('Automatic folder preparation requires a single Canon, Nikon or Sony RAW acquisition')
     root, result = job_directories(destination, temporary if temporary is not None else default_work_directory(artifacts),
                                    results_in_temporary=True)
     job = dict(created_at=datetime.now(timezone.utc).isoformat(), folders={role: str(Path(folder).resolve()) for role, folder in folders.items() if folder},
@@ -244,7 +259,7 @@ def create_folder_job(folders, *, mode='aesthetic', bias_fallback=False, save_in
     return path, job
 
 
-def create_job(source, review, destination, indices, method, lunar_margin=None, temporary=None):
+def create_job(source, review, destination, indices, method, lunar_margin=0, temporary=None):
     from .lunar import validate_margin
     validate_margin(lunar_margin)
     source, review = Path(source).resolve(), Path(review).resolve()
@@ -293,6 +308,8 @@ def set_job_status(path, status, message=''):
 
 def unfinished_jobs(temporary, *, include_completed=False):
     """Inspect only job records, never recursively scan original image folders."""
+    if not temporary or not str(temporary).strip():
+        return []
     found = []
     for path in (Path(temporary)/'.coronahdr-jobs').glob('*/job.json'):
         try:
@@ -321,6 +338,7 @@ def resume_folder_job(path, *, destination=None, base_name=None):
         except BlockingIOError:
             raise ValueError('This job is still processing') from None
         standalone = job.get('publication') == 'standalone_final_files_v1'
+        validate_raw_folders(job['folders'])
         destination = output_path(job['destination'] if destination is None else destination,
                                   allow_existing_products=standalone)
         base = output_base_name(job.get('output_base_name', '') if base_name is None else base_name)

@@ -137,6 +137,24 @@ def _chain_terms(sets, covered, statistic):
     return terms
 
 
+def _anchored_chain(terms, whole):
+    """Sum corrections from whole annuli (AEL b7e96feaf7)."""
+    cumulative = np.cumsum(terms)
+    anchors = np.flatnonzero(whole)
+    if not len(anchors):
+        return cumulative
+    correction = np.zeros_like(cumulative)
+    first, last = anchors[0], anchors[-1]
+    correction[:first] = cumulative[:first] - cumulative[first]
+    correction[last + 1:] = cumulative[last + 1:] - cumulative[last]
+    for gap in np.flatnonzero(np.diff(anchors) > 1):
+        left, right = anchors[gap], anchors[gap + 1]
+        weight = (np.arange(left + 1, right) - left) / (right - left)
+        values = cumulative[left + 1:right]
+        correction[left + 1:right] = (1 - weight)*(values - cumulative[left]) + weight*(values - cumulative[right])
+    return correction
+
+
 def continuous_nrgf(img, valid, geometry, *, center='sun', bin_px=1., robust=True,
                     min_count=50, smooth_bins=0., spread_about='profile', partial_annuli='observed'):
     """Evaluate annular mean/spread at the actual radius, without image smoothing.
@@ -160,8 +178,8 @@ def continuous_nrgf(img, valid, geometry, *, center='sun', bin_px=1., robust=Tru
     out of an annulus, its median and spread are those of the angles left, and they jump when a bright or a faint
     sector leaves: the filter draws that jump as a ring around the Sun. With ``'chain'`` every step of the profile and
     of the spread from one annulus to the next is measured on the position-angle cells (1 degree) that both annuli
-    cover, wherever those cells change; where they do not change, the step is the usual one, so whole annuli give
-    exactly the ``'observed'`` result. No pixel is filled in: only the two curves the filter divides by are bridged.
+    cover, wherever those cells change. The correction is anchored to whole annuli, with a linear blend between
+    anchors across cut stretches. Only the two curves the filter divides by are bridged.
     """
     if spread_about not in ('profile', 'bin'):
         raise ValueError("spread_about must be 'profile' or 'bin'")
@@ -359,17 +377,19 @@ def continuous_nrgf(img, valid, geometry, *, center='sun', bin_px=1., robust=Tru
         if covered is not None:
             here = cellof[lo:hi]
             pieces = [slice(cuts[k]-lo, cuts[k+1]-lo) for k in run]
-            terms = _chain_terms([(au[s], here[s]) for s in pieces], covered[run], np.median if robust else np.mean)
+            cells = covered[run]
+            whole = cells.all(axis=1)
+            terms = _chain_terms([(au[s], here[s]) for s in pieces], cells, np.median if robust else np.mean)
             if terms is not None and terms.any():
-                nd = fwd(tr, inv(tr, nd)*np.exp(np.cumsum(terms)))
+                nd = fwd(tr, inv(tr, nd)*np.exp(_anchored_chain(terms, whole)))
                 s1 = _node_derivatives(nd, anchors[run])[0]
                 y = smooth(nd, run)
                 res = au-along(y, run, ru, tr, s1 if smooth_bins == 0 else _node_derivatives(y, anchors[run])[0])
                 sp, _ = spread(res, run)
             spread_of = ((lambda z: 1.4826*np.median(np.abs(z-np.median(z)))) if robust else np.std)
-            terms = _chain_terms([(res[s], here[s]) for s in pieces], covered[run], spread_of)
+            terms = _chain_terms([(res[s], here[s]) for s in pieces], cells, spread_of)
             if terms is not None and terms.any():
-                sp = sp*np.exp(np.cumsum(terms))
+                sp = sp*np.exp(_anchored_chain(terms, whole))
         resid[lo:hi] = res; sd2[run] = sp; angular[run] = angular_spread(res, run, au)
         dIdy = 1. if tr[0] == 'lin' else np.exp(nd) if tr[0] == 'log' else tr[1]*np.cosh(nd)
         floor[run] = eps*(mag[run]+np.abs(s1*dIdy)*anchors[run])+4*tiny

@@ -5,7 +5,7 @@ import re
 
 from PySide6.QtCore import QEvent, QObject, QPoint, QRect, Qt
 from PySide6.QtGui import QColor, QPalette, QTextDocument
-from PySide6.QtWidgets import QApplication, QAbstractItemView, QComboBox, QHeaderView, QLabel, QSpinBox, QToolTip, QWidget
+from PySide6.QtWidgets import QApplication, QAbstractItemView, QComboBox, QHeaderView, QLabel, QMenu, QSpinBox, QToolTip, QWidget
 
 
 STYLE = '''
@@ -125,7 +125,13 @@ class TooltipParagraphs(QObject):
             return False
         text = None
         tip_rect = QRect()
-        if view is not None:
+        if isinstance(widget, QMenu) and widget.toolTipsVisible():
+            action = widget.actionAt(event.pos())
+            if action is None or action.isSeparator():
+                return False
+            text = action.toolTip()
+            tip_rect = widget.actionGeometry(action)
+        elif view is not None:
             position = view.viewport().mapFromGlobal(widget.mapToGlobal(event.pos()))
             if isinstance(view, QHeaderView):
                 section = view.logicalIndexAt(position)

@@ -12,6 +12,38 @@ from PySide6.QtWidgets import QApplication
 from coronahdr.desktop_previews import HDRPreview, hdr_display, render_preview
 
 
+def test_prominence_overlay_is_preview_only_and_follows_crop(monkeypatch, tmp_path):
+    from coronahdr import desktop_previews as module
+    app = QApplication.instance() or QApplication([])
+    widget = HDRPreview()
+    image = QImage(40, 30, QImage.Format.Format_RGB888)
+    image.fill(0)
+    mask = np.zeros((30, 40), bool)
+    mask[9, 15] = True
+
+    def render(*args, diagnostics, native_detail):
+        assert native_detail
+        diagnostics.update(mask=mask, warnings=('Review the limb',))
+        return image, mask.shape, None, None
+
+    monkeypatch.setattr(module, 'render_preview', render)
+    task = module.PreviewTask('corona', tmp_path/'master.fits', 0, None, widget.generations['corona'],
+                              filter_config={'protect_achf': True}, native_detail=True)
+    task.signals.done.connect(widget.finished)
+    task.run()
+    assert widget.show_prominence_mask.isEnabled()
+    assert widget.mask_warnings.text() == 'Review the limb'
+    assert widget.labels['corona'].overlay is None
+    widget.crop = (10, 5, 20, 20)
+    widget.show_prominence_mask.setChecked(True)
+    overlay = widget.labels['corona'].overlay
+    assert overlay.pixelColor(5, 4).alpha() > 0
+    assert overlay.pixelColor(4, 4).alpha() == 0
+    assert widget.images['corona'] == image
+    assert widget.filter_options() is None
+    widget.close()
+
+
 def test_filter_geometry_dialog_explains_every_control(monkeypatch, tmp_path):
     from PySide6.QtWidgets import QDialog, QDialogButtonBox, QDoubleSpinBox
     app = QApplication.instance() or QApplication([])
@@ -134,6 +166,8 @@ def test_render_tasks_discard_stale_results(monkeypatch, tmp_path):
     monkeypatch.setattr(module, 'render_preview', render)
     widget.set_path('corona', tmp_path/'a.tiff')
     widget.set_path('corona', tmp_path/'b.tiff')
+    assert not widget.activity.isHidden()
+    assert widget.activity_label.text() == 'Rendering HDR preview…'
     for _ in range(100):
         app.processEvents()
         if not widget.tasks:
@@ -141,6 +175,7 @@ def test_render_tasks_discard_stale_results(monkeypatch, tmp_path):
         QTest.qWait(10)
     assert threads and all(thread != widget.thread() for thread in threads)
     assert not widget.tasks and 'b.tiff' in widget.titles['corona'].toolTip()
+    assert widget.activity.isHidden()
     widget.close()
 
 

@@ -109,6 +109,9 @@ def test_folder_mode_dispatch_and_diagnostic_warnings(case, tmp_path, monkeypatc
     audit = {'light': [], 'dark': [dict(effective_role='bias', selected_role='dark')] if use_alias else []}
     original['rejected_frames'] = [dict(index=2, reason='Reference-level radiometric disagreement',
                                         diagnostic=dict(raw_relative_error=.23, raw_regional_relative_errors=[.25]))]
+    original['registration'] = dict(reference_radiometry={
+        '1': dict(raw_relative_error=.02, raw_regional_relative_errors=[.01, .10]),
+    })
     (source/'report.json').write_text(json.dumps(original))
     selections = []
     def select(rows):
@@ -174,6 +177,9 @@ def test_folder_mode_dispatch_and_diagnostic_warnings(case, tmp_path, monkeypatc
     assert any('saturated' in warning for warning in updated['warnings'])
     assert any('without valid observations' in warning for warning in updated['warnings'])
     if alignment == 'conservative':
+        assert selections[0]['reason'] == 'Passed preparation checks'
+        assert selections[1]['status'] == 'accepted'
+        assert '10.0% brightness disagreement' in selections[1]['reason']
         assert selections[2]['reason'] == 'Reference-level radiometric disagreement'
         assert selections[2]['measurements']['median_error'] == .23
         assert not any('unreliable geometries' in warning for warning in updated['warnings'])

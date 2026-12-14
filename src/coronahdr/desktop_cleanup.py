@@ -6,10 +6,11 @@ import sys
 from PySide6.QtCore import QObject, QRunnable, QSettings, QThreadPool, Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QTextOption
 from PySide6.QtWidgets import (QApplication, QCheckBox, QDialog, QDialogButtonBox, QHBoxLayout, QLabel, QListWidget,
-    QMenu, QPlainTextEdit, QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout)
+    QMenu, QPlainTextEdit, QProgressBar, QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout)
 
 from .cleanup import clean_jobs, scan_jobs
 from .desktop_paths import choose_directory
+from .desktop_style import scroll_tooltips
 
 
 def locations():
@@ -40,6 +41,8 @@ def message_dialog(parent, title, text, *, confirm=False):
     layout = QVBoxLayout(dialog)
     message = QPlainTextEdit()
     message.setReadOnly(True)
+    message.setToolTip('Scroll to review the full message. Select text to copy file paths or errors.')
+    scroll_tooltips(message, 'the full message')
     message.setWordWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
     message.setPlainText(text)
     layout.addWidget(message)
@@ -48,7 +51,11 @@ def message_dialog(parent, title, text, *, confirm=False):
     buttons.accepted.connect(dialog.accept)
     buttons.rejected.connect(dialog.reject)
     if confirm:
+        buttons.button(QDialogButtonBox.StandardButton.Yes).setToolTip('Permanently remove the selected temporary job data. Deleted preparation cannot be resumed.')
+        buttons.button(QDialogButtonBox.StandardButton.No).setToolTip('Keep all temporary data and return to the job list.')
         buttons.button(QDialogButtonBox.StandardButton.No).setDefault(True)
+    else:
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setToolTip('Dismiss this message and return to cleanup.')
     layout.addWidget(buttons)
     screen = parent.screen() if parent else QApplication.primaryScreen()
     available = screen.availableGeometry()
@@ -86,6 +93,7 @@ class CleanupDialog(QDialog):
     def __init__(self, parent, initial):
         super().__init__(parent)
         self.setWindowTitle('Clean up temporary data')
+        self.setProperty('coronahdr_tooltips', True)
         self.resize(1200, 680)
         self.task = None
         self.jobs = []
@@ -99,7 +107,8 @@ class CleanupDialog(QDialog):
         self.locations = QListWidget()
         self.locations.addItems(locations())
         self.locations.setMaximumHeight(90)
-        self.locations.setToolTip('Temporary folders searched for application job records; disconnected folders remain listed.')
+        self.locations.setToolTip('Right-click to open a location. Reconnect missing drives and refresh before deleting jobs so dependencies can be checked.')
+        scroll_tooltips(self.locations, 'the list of temporary locations')
         self.locations.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.locations.customContextMenuRequested.connect(self.location_menu)
         layout.addWidget(self.locations)
@@ -122,6 +131,16 @@ class CleanupDialog(QDialog):
         layout.addWidget(self.select_all)
         self.table = QTableWidget(0, 7)
         self.table.setHorizontalHeaderLabels(['Select', 'Folder size (estimate)', 'Date and time', 'Status', 'Lights', 'Temporary folder', 'Output folder'])
+        for column, tip in enumerate((
+                'Check an inactive job to include it in the deletion review. Active jobs are locked.',
+                'Estimated size of the job folder. The actual space freed can differ.',
+                'Local time with the source of the timestamp in parentheses.',
+                'Job state at the last scan. Refresh after a running job finishes.',
+                'Original input location. Right-click to open it. Cleanup leaves the originals in place.',
+                'Location containing the job cache. Right-click to open this location or the specific job folder.',
+                'Location of final outputs. Check that the files are available before removing preparation data.')):
+            self.table.horizontalHeaderItem(column).setToolTip(tip)
+        scroll_tooltips(self.table, 'the temporary jobs')
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.table.setToolTip('Check each inactive job whose temporary data you want to delete.')
         self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -129,11 +148,17 @@ class CleanupDialog(QDialog):
         self.table.itemChanged.connect(self.update_total)
         layout.addWidget(self.table)
         self.status = QLabel('Scanning…')
+        self.status.setToolTip('Review the selected job count, estimated size and any unavailable locations before deletion.')
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 0)
+        self.progress.setAccessibleName('Temporary files cleanup activity')
+        self.progress.setToolTip('Animates while temporary jobs are being scanned or deleted.')
+        layout.addWidget(self.progress)
         bottom = QHBoxLayout()
         self.delete_button = QPushButton('Delete selected data…')
-        self.delete_button.setToolTip('Review and confirm permanent deletion of selected job data.')
+        self.delete_button.setToolTip('Review the selection before permanent deletion. Removing caches, masks and reports prevents resume and some inspections. Published images and logs are protected.')
         self.delete_button.clicked.connect(self.confirm_delete)
         self.close_button = QPushButton('Close')
         self.close_button.setToolTip('Close the cleanup window.')
@@ -155,10 +180,12 @@ class CleanupDialog(QDialog):
     def folder_menu(self, widget, position, path, job_path=None, available=True):
         name = 'Finder' if sys.platform == 'darwin' else 'Explorer' if sys.platform == 'win32' else 'file manager'
         menu = QMenu(self)
+        menu.setToolTipsVisible(True)
         action = menu.addAction(f'Open in {name}' if available else 'Folder unavailable', lambda: self.open_folder(path))
+        action.setToolTip(str(path))
         action.setEnabled(available)
         if job_path and job_path != path:
-            menu.addAction(f'Open job folder in {name}', lambda: self.open_folder(job_path))
+            menu.addAction(f'Open job folder in {name}', lambda: self.open_folder(job_path)).setToolTip(str(job_path))
         menu.exec(widget.viewport().mapToGlobal(position))
 
     def location_menu(self, position):
@@ -194,10 +221,12 @@ class CleanupDialog(QDialog):
             self.scan()
 
     def set_busy(self, busy):
+        self.progress.setVisible(busy)
         for item in (self.add_button, self.remove_button, self.refresh_button, self.delete_button, self.close_button, self.select_all, self.table):
             item.setEnabled(not busy)
 
     def run_task(self, selected=None):
+        self.status.setText('Scanning for temporary jobs…' if selected is None else 'Deleting selected temporary data…')
         self.set_busy(True)
         self.task = CleanupTask(self.paths(), selected)
         self.task.signals.progress.connect(self.status.setText)
@@ -222,6 +251,8 @@ class CleanupDialog(QDialog):
             box.setData(Qt.ItemDataRole.UserRole, row)
             box.setFlags(Qt.ItemFlag.NoItemFlags if row['active'] else Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable)
             box.setCheckState(Qt.CheckState.Unchecked)
+            box.setToolTip('This job is active or locked. Refresh after it finishes.' if row['active']
+                           else self.table.horizontalHeaderItem(0).toolTip())
             self.table.setItem(i, 0, box)
             try:
                 date = datetime.fromisoformat(row['date']).astimezone().strftime('%Y-%m-%d %H:%M:%S')
@@ -235,7 +266,8 @@ class CleanupDialog(QDialog):
                 item = SizeItem(str(value)) if column == 1 else QTableWidgetItem(str(value))
                 if column == 1:
                     item.setData(Qt.ItemDataRole.UserRole, row['bytes'])
-                item.setToolTip(str(value))
+                detail = job.get('folders', {}).get('light', job.get('source', value)) if column == 4 else value
+                item.setToolTip(f'{detail}\n{self.table.horizontalHeaderItem(column).toolTip()}')
                 self.table.setItem(i, column, item)
         self.table.blockSignals(False)
         self.table.setSortingEnabled(True)

@@ -6,6 +6,7 @@ from PySide6.QtWidgets import QApplication, QComboBox, QDialog, QDialogButtonBox
 
 def _prompt(parent, title, message, choices=None, text=''):
     dialog = QDialog(parent)
+    dialog.setProperty('coronahdr_tooltips', True)
     dialog.setWindowTitle(title)
     layout = QVBoxLayout(dialog)
     label = QLabel(message)
@@ -14,13 +15,17 @@ def _prompt(parent, title, message, choices=None, text=''):
     layout.addWidget(label)
     if choices is None:
         control = QLineEdit(text)
+        control.setToolTip('Enter a filename prefix without an extension or folder path. Use a new name to preserve earlier outputs.')
     else:
         control = QComboBox()
         control.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         control.setMinimumContentsLength(20)
         control.addItems(choices)
+        control.setToolTip('Review the options before confirming. The selection takes effect when you click OK.')
     layout.addWidget(control)
     buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+    buttons.button(QDialogButtonBox.StandardButton.Ok).setToolTip('Use the entered name.' if choices is None else 'Apply the selected option.')
+    buttons.button(QDialogButtonBox.StandardButton.Cancel).setToolTip('Close without confirming. A processing step waiting for this decision may stop.')
     buttons.accepted.connect(dialog.accept)
     buttons.rejected.connect(dialog.reject)
     layout.addWidget(buttons)

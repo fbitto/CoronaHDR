@@ -7,7 +7,6 @@ from .desktop_style import heading, label_tooltips, path_tooltip, scroll_tooltip
 from .desktop_paths import ask_choice, ask_text, choose_directory, choose_output_folder
 from .desktop_jobs import create_folder_job, OutputNameConflict
 from .folder_import import ROLES, related_folders
-from .work_paths import default_work_directory
 
 
 class FolderDialog(QDialog):
@@ -31,26 +30,30 @@ class FolderDialog(QDialog):
         layout = QVBoxLayout(content)
         layout.setContentsMargins(12, 12, 12, 12)
         layout.setSpacing(6)
-        note = QLabel('Select the original image folders. Supported RAW data get a new acquisition recipe '
-            'with measured lunar exclusions and coronal registration. '
-            'Select matching calibration folders when available. Choose temporary and output locations on any drive.')
+        note = QLabel('Select the lights and any matching calibration folders. '
+                      'Choose temporary and output locations on any drive.')
         note.setWordWrap(True)
         layout.addWidget(note)
         load = QPushButton('Load settings…')
-        load.setToolTip('Load a saved job settings JSON into this form for review and editing.')
+        load.setToolTip('Open a settings JSON from a previous output folder. Review the restored input, temporary and output paths before starting, especially after moving drives.')
         load.clicked.connect(self.load_settings)
         layout.addWidget(load)
         layout.addWidget(heading('Image folders and output', 'Choose original image folders and locations for processing files and final results.'))
+        raw_note = QLabel('<b>Processing won’t start if an input folder contains subfolders or other files.</b> '
+                          'Put only original RAW images directly in each lights or calibration folder.')
+        raw_note.setWordWrap(True)
+        raw_note.setToolTip('Use one camera body per stack. Supported files are Canon CR2/CR3, Nikon NEF/NRW and Sony ARW. Keep subfolders, links and other files outside every input folder. Finder’s .DS_Store is ignored.')
+        layout.addWidget(raw_note)
         form = QFormLayout()
         for role in ROLES:
             edit = QLineEdit()
             edit.setReadOnly(True)
             path_tooltip(edit, {
-                'light': 'Original eclipse exposures to align and blend; source files are never modified.',
-                'bias': 'Bias exposures for detector pedestal correction; they do not measure thermal dark current.',
-                'dark': 'Matched dark exposures for thermal signal and pedestal correction.',
-                'flat': 'Matched flat-field exposures for pixel response and optical illumination correction.',
-                'dark_flat': 'Dark exposures matched to the flats, for correcting their pedestal and thermal signal.'}[role])
+                'light': 'Choose the original eclipse exposures from one camera at the same ISO, aperture and focal length. Shutter speeds can vary. Use only RAW files with no subfolders.',
+                'bias': 'Optional. Use short, covered exposures from the same camera at the same ISO to measure the detector offset. Bias frames cannot measure thermal signal.',
+                'dark': 'Optional. Use covered exposures matched to the lights by camera, ISO, exposure time and temperature. They measure detector offset and thermal signal.',
+                'flat': 'Optional. Use evenly illuminated exposures taken with the same optics, focus and aperture to correct uneven illumination and pixel response.',
+                'dark_flat': 'Optional. Use covered exposures matched to the flats, including their exposure time and ISO. These correct the offset and thermal signal in the flats.'}[role])
             self.folders[role] = edit
             row = QWidget()
             line = QHBoxLayout(row)
@@ -71,8 +74,9 @@ class FolderDialog(QDialog):
             line.addWidget(clear)
             form.addRow('Lights' if role == 'light' else role.replace('_', ' ').title(), row)
         layout.addLayout(form)
-        self.temporary = QLineEdit(str(default_work_directory()))
-        path_tooltip(self.temporary, 'Prepared caches, reports, diagnostic masks and optional intermediates stay here; processing may need substantial free space.')
+        self.temporary = QLineEdit()
+        self.temporary.setPlaceholderText('Choose a temporary files folder')
+        path_tooltip(self.temporary, 'Choose an existing folder outside the input and output folders. Allow space for prepared frames, masks, reports and intermediate files. Keep it available for inspection and resume.')
         self.destination = QLineEdit()
         self.destination.setPlaceholderText('Defaults to HDR_output beside the Lights folder')
         path_tooltip(self.destination, 'The selected final FITS and/or TIFF images, settings JSON and job log are saved here. Defaults to HDR_output beside Lights; existing files are never overwritten.')
@@ -95,12 +99,17 @@ class FolderDialog(QDialog):
             form.addRow(label, row)
         self.base_name = QLineEdit()
         self.base_name.setPlaceholderText('Optional — for example, Eclipse 2026')
-        self.base_name.setToolTip('Optional output base, for example Eclipse_scientific.tiff and Eclipse_scientific.log. A blank name uses CoronaHDR; existing files are never overwritten.')
+        self.base_name.setToolTip('Enter a filename prefix without a path or extension. For example, Eclipse can produce Eclipse_scientific.tiff. Leave blank to use CoronaHDR. Existing outputs are protected.')
         form.addRow('Output file base name', self.base_name)
         self.output_format = ScrollSafeComboBox()
         self.output_format.addItem('FITS and TIFF', 'both')
         self.output_format.addItem('FITS only', 'fits')
         self.output_format.addItem('TIFF only', 'tiff')
+        for index, tip in enumerate((
+                'Save the linear HDR in both formats. This uses more output space than choosing one format.',
+                'Save a linear FITS master for astronomy software. No final TIFF is written.',
+                'Save a linear TIFF master for image editors. Use nonlinear export separately to save the preview stretch.')):
+            self.output_format.setItemData(index, tip, Qt.ItemDataRole.ToolTipRole)
         self.output_format.setToolTip('Choose which final image files to save in the output folder. Temporary processing may still create both formats.')
         scroll_tooltips(self.output_format.view(), 'the final image format choices')
         form.addRow('Final image format', self.output_format)
@@ -110,14 +119,14 @@ class FolderDialog(QDialog):
         self.lunar_margin = ScrollSafeSpinBox()
         self.lunar_margin.setRange(-4, 4)
         self.lunar_margin.setSuffix(' px')
-        self.lunar_margin.setToolTip('Relative to the detected lunar edge. Negative values retain more limb; positive values exclude more.')
+        self.lunar_margin.setToolTip('Adjust the lunar exclusion in native pixels. Zero follows the detected edge. Positive values hide more near the limb. Negative values retain more detail but may include bright edge artifacts.')
         self.lunar_margin.lineEdit().setToolTip(self.lunar_margin.toolTip())
         form.addRow('Lunar margin', self.lunar_margin)
         self.hdr_mode = ScrollSafeComboBox()
         self.hdr_mode.addItem('Aesthetic — smooth HDR, empirical matching', 'aesthetic')
         self.hdr_mode.addItem('Scientific — weighted HDR, strict rejection', 'scientific')
         self.hdr_mode.addItem('Both — scientific and aesthetic', 'both')
-        self.hdr_mode.setToolTip('Aesthetic uses empirical brightness matching and smooth blending. Scientific applies strict radiometric rejection; both creates separate products. Neither is absolutely calibrated radiance.')
+        self.hdr_mode.setToolTip('Choose Aesthetic for smooth exposure transitions or Scientific for stricter brightness consistency checks. Both saves two separate masters. Neither gives absolute radiance.')
         for index, tip in enumerate((
                 'Create a visual HDR with empirical matching and smooth exposure transitions; the result is not calibrated radiance.',
                 'Create a relative-linear HDR with strict radiometric rejection; incompatible exposures can be excluded.',
@@ -128,7 +137,7 @@ class FolderDialog(QDialog):
         self.alignment = ScrollSafeComboBox()
         self.alignment.addItem('Conservative — existing shift-only checks', 'conservative')
         self.alignment.addItem('AEL-style visual — rotation, experimental', 'ael_visual')
-        self.alignment.setToolTip('Conservative uses the existing shift-only checks. AEL-style visual estimates rotation for aesthetic output; it is experimental and does not apply independent graph or lens-distortion checks. When AEL-style visual and Both outputs are selected, scientific uses conservative alignment and aesthetic uses AEL-style visual alignment.')
+        self.alignment.setToolTip('Conservative corrects shifts only. Try experimental AEL-style visual alignment for field rotation. It skips independent graph and lens distortion checks. In Both mode the scientific stack still uses shifts only.')
         self.alignment.setItemData(0, 'Use existing conservative shift-only registration; field rotation is not corrected.', Qt.ItemDataRole.ToolTipRole)
         self.alignment.setItemData(1, 'Use masked AEL-style ECC rotation for an aesthetic stack. This is experimental and is not qualified as scientific geometry. Frames can be excluded; inspect coronal detail and the lunar limb for unsupported gaps.', Qt.ItemDataRole.ToolTipRole)
         scroll_tooltips(self.alignment.view(), 'the alignment choices')
@@ -145,7 +154,7 @@ class FolderDialog(QDialog):
         for name in ('calibrated', 'debayered', 'registered'):
             checkbox = QCheckBox(f'Save {name}')
             checkbox.setToolTip({
-                'calibrated': 'Save detector samples after bias, dark and flat correction, before demosaicing.',
+                'calibrated': 'Save detector samples after the available calibration corrections, before demosaicing.',
                 'debayered': 'Save prepared linear camera RGB at native geometry; monochrome inputs remain monochrome.',
                 'registered': 'Save accepted frames aligned to the HDR canvas, before HDR exposure division and empirical matching.'}[name] + ' Writes float32 TIFFs and masks to the temporary job folder; can require substantial disk space.')
             self.save_intermediates[name] = checkbox
@@ -166,6 +175,7 @@ class FolderDialog(QDialog):
             edit.textChanged.connect(self.update_calibration_warning)
         self.update_calibration_warning()
         self.status = QLabel('Preparation and geometry are created automatically inside the temporary files folder.')
+        self.status.setTextFormat(Qt.TextFormat.PlainText)
         self.status.setWordWrap(True)
         self.status.setProperty('role', 'status')
         outer.addWidget(self.status)
@@ -178,7 +188,7 @@ class FolderDialog(QDialog):
         start = actions.addButton('Process folders', QDialogButtonBox.ButtonRole.AcceptRole)
         start.setDefault(True)
         start.setProperty('primary', True)
-        start.setToolTip('Validate the selected originals and storage paths, then prepare, register and build the HDR in a background worker.')
+        start.setToolTip('Check all input folders and storage paths, then prepare and align the frames. If camera serials are missing, confirm that lights and calibration frames came from the same body before calibration.')
         start.clicked.connect(self.submit)
         outer.addWidget(actions)
         start.setFocus()
@@ -216,8 +226,6 @@ class FolderDialog(QDialog):
         if path:
             self.folders[role].setText(path)
             if role == 'light':
-                from pathlib import Path
-                self.lunar_margin.setValue(-2 if any(p.suffix.lower() == '.nef' for p in Path(path).iterdir()) else 0)
                 self.offer_related(path)
 
     def choose_storage(self, edit, temporary):

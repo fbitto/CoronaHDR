@@ -22,7 +22,6 @@ from .desktop_jobs import create_job, set_job_status, is_published
 from .desktop_cleanup import CleanupDialog, remember_location
 from .desktop_previews import HDRPreview
 from .desktop_style import apply_theme, heading, label_tooltips, path_tooltip, scroll_tooltips, ScrollSafeComboBox, ScrollSafeSpinBox
-from .work_paths import default_work_directory
 
 
 def review_alignment_frames(parent, rows, *, conservative=False):
@@ -42,7 +41,11 @@ def review_alignment_frames(parent, rows, *, conservative=False):
     table = QTableWidget(len(rows), 8)
     table.setHorizontalHeaderLabels(['Include' if conservative else 'Include candidate', 'File', 'Status', 'Exposure', 'Correlation',
         'Median error' if conservative else 'Rotation (°)', 'Regional error' if conservative else 'Fit difference (px)', 'Criteria or reason'])
-    for column, tip in {3: 'Exposure time from image metadata.',
+    for column, tip in {0: 'Check the frames to include. The reference stays fixed.' if conservative else
+                           'Check a candidate only after reviewing its alignment. This overrides the failed visual checks for that frame.',
+                        1: 'Original filename. Use it to compare this frame with the source exposure.',
+                        2: 'Preparation outcome. Review the reason before changing the selection.',
+                        3: 'Nearest nominal shutter speed for the recorded exposure time.',
                         4: 'Held-out coronal correlation; the visual check requires at least 0.650.',
                         5: 'Estimated rotation in degrees; the visual check requires an absolute value no greater than 0.500°.',
                         6: 'Maximum disagreement with the spatially split rigid fit in native pixels; the limit is 1 pixel. An unavailable result means the check did not produce a valid fit.',
@@ -59,6 +62,8 @@ def review_alignment_frames(parent, rows, *, conservative=False):
         item.setFlags((Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable)
                       if selectable and not row.get('reference') else Qt.ItemFlag.NoItemFlags)
         item.setCheckState(Qt.CheckState.Checked if conservative and row['status'] == 'accepted' else Qt.CheckState.Unchecked)
+        item.setToolTip('The reference defines alignment and must remain included.' if row.get('reference') else
+                        table.horizontalHeaderItem(0).toolTip() if selectable else row['reason'])
         table.setItem(row_number, 0, item)
         measurements = row.get('measurements', {})
         check = measurements.get('independent_check', {})
@@ -79,11 +84,13 @@ def review_alignment_frames(parent, rows, *, conservative=False):
                   correlation, rotation, difference, reason)
         for column, value in enumerate(values, 1):
             table.setItem(row_number, column, QTableWidgetItem(value))
-            table.item(row_number, column).setToolTip(table.horizontalHeaderItem(column).toolTip() or value)
+            table.item(row_number, column).setToolTip(f'{value}\n{table.horizontalHeaderItem(column).toolTip()}')
     table.resizeColumnsToContents()
     table.horizontalHeader().setStretchLastSection(True)
     layout.addWidget(table)
     buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+    buttons.button(QDialogButtonBox.StandardButton.Ok).setToolTip('Continue processing with the reviewed selection.')
+    buttons.button(QDialogButtonBox.StandardButton.Cancel).setToolTip('Stop processing without applying this selection. Original frames are unchanged.')
     buttons.accepted.connect(dialog.accept)
     buttons.rejected.connect(dialog.reject)
     layout.addWidget(buttons)
@@ -244,7 +251,8 @@ class CoronaWindow(QMainWindow):
         path_tooltip(self.review, 'Hash-bound registration geometry selected by the app for this run.')
         self.destination = QLineEdit()
         path_tooltip(self.destination, 'Folder for the HDR master and diagnostic files. Existing files are never overwritten.')
-        self.temporary = QLineEdit(str(default_work_directory()))
+        self.temporary = QLineEdit()
+        self.temporary.setPlaceholderText('Choose a temporary files folder')
         path_tooltip(self.temporary, 'Prepared caches and diagnostic masks are retained here for reuse. Keep this folder available after processing.')
         self.method = ScrollSafeComboBox()
         self.method.setToolTip('Aesthetic blends exposures with empirical brightness matching. Radiometric keeps strict response-consistency rejection.')
@@ -311,7 +319,7 @@ class CoronaWindow(QMainWindow):
         self.open_image_button.setToolTip('Open a completed FITS or TIFF image for inspection without a settings file.')
         self.open_image_button.clicked.connect(self.open_hdr_image)
         self.resume_button = QPushButton('Resume / revise…')
-        self.resume_button.setToolTip('Find saved folder jobs and reuse verified completed stages.')
+        self.resume_button.setToolTip('Choose the temporary folder from an earlier run to resume it or revise a completed stack. Keep the original inputs and saved preparation files available.')
         self.resume_button.clicked.connect(self.resume_work)
         self.cleanup_button = QPushButton('Clean up temporary data…')
         self.cleanup_button.setToolTip('Review previous jobs and remove selected temporary data while protecting final images and logs.')
@@ -328,17 +336,21 @@ class CoronaWindow(QMainWindow):
         self.more_button = QPushButton('More')
         self.more_button.setMinimumHeight(38)
         self.more_button.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self.more_button.setToolTip('Resume work, clean up temporary data, or learn about CoronaHDR.')
+        self.more_button.setToolTip('Resume or revise a stack, inspect lunar coverage and exposure seams, manage temporary files or open About.')
         menu = QMenu(self.more_button)
+        menu.setToolTipsVisible(True)
         menu_items = []
         for button in (self.resume_button, self.cleanup_button, self.about_button):
             action = menu.addAction(button.text())
+            action.setToolTip(button.toolTip())
             action.triggered.connect(button.click)
             menu_items.append((action, button))
         self.mask_action = menu.addAction('Inspect lunar coverage')
+        self.mask_action.setToolTip('Inspect the last completed HDR for missing observations inside and outside the lunar region. Requires the retained lunar mask.')
         self.mask_action.setEnabled(False)
         self.mask_action.triggered.connect(self.inspect_lunar)
         self.seam_action = menu.addAction('Inspect exposure seams…')
+        self.seam_action.setToolTip('Choose an aesthetic result folder with retained frame weights. Compare changes in frame contributions with brightness changes in the green channel.')
         self.seam_action.triggered.connect(self.inspect_seams)
         menu.aboutToShow.connect(lambda: [action.setEnabled(button.isEnabled()) for action, button in menu_items])
         self.more_button.setMenu(menu)
@@ -464,10 +476,9 @@ class CoronaWindow(QMainWindow):
         self.statusBar().addWidget(self.status, 1)
         self.statusBar().addPermanentWidget(self.progress)
         self.statusBar().addPermanentWidget(self.cancel_button)
-        self.progress.setMaximumWidth(220)
         self.cancel_button.hide()
         for widget, tip in (
-                (self.import_button, 'Select original image and calibration folders, processing options and storage locations.'),
+                (self.import_button, 'Start with one folder of RAW lights and optional matching calibration folders. Keep other files and subfolders out of each input folder. Choose separate temporary and output locations.'),
                 (self.start_button, 'Build the HDR master from the selected frames using the chosen method.'),
                 (self.cancel_button, 'Stop the worker safely. Incomplete files remain in temporary storage; originals are unchanged.'),
                 (self.open_button, 'Open the completed result folder in the system file browser.'),
@@ -554,12 +565,7 @@ class CoronaWindow(QMainWindow):
             if geometry and geometry['input_source_sha256'] != [a['metadata']['source_sha256'] for a in report['inputs']]:
                 raise ValueError('Geometry review does not match the source inputs')
             self.report = report
-            margin = report['output'].get('lunar_margin_px', 0) if 'output' in report else 0
-            from .lunar import fitted_disk
-            if any(i['metadata'].get('lunar_disk') and fitted_disk(i['metadata'])[2] < i['metadata']['lunar_disk'][2]
-                   and 'Nikon' in i['metadata'].get('response_group', '') for i in report['inputs']):
-                margin = report.get('output', {}).get('lunar_margin_px', -2)
-            self.lunar_margin.setValue(margin)
+            self.lunar_margin.setValue(0)
             self.loaded_source = root
             self.loaded_review = Path(self.review.text()).resolve() if geometry else None
             reference = report.get('reference', report['recipe'].get('reference'))
@@ -780,6 +786,7 @@ class CoronaWindow(QMainWindow):
         dialog.setWindowTitle('Lunar coverage of the last completed HDR')
         layout = QVBoxLayout(dialog)
         label = QLabel()
+        label.setToolTip('Cyan marks valid data partly covered by lunar masks. Blue marks missing data in the lunar region. Orange marks gaps elsewhere.')
         label.setPixmap(QPixmap.fromImage(image).scaled(
             dialog.screen().availableGeometry().size() * .8, Qt.AspectRatioMode.KeepAspectRatio))
         layout.addWidget(label)
@@ -787,6 +794,7 @@ class CoronaWindow(QMainWindow):
         dialog.exec()
 
     def launch_job(self):
+        self.status.setToolTip('Current processing stage or most recent error. Open the log for details.')
         self.started_at = time.monotonic()
         self.mask_action.setEnabled(False)
         self.saved_log_generation += 1
@@ -863,7 +871,13 @@ class CoronaWindow(QMainWindow):
         else:
             self.progress.setRange(0, total)
             self.progress.setValue(min(completed, total))
-            self.progress.setFormat(f'%v / %m {unit or "items"}')
+            label = unit or 'items'
+            self.progress.setFormat(f'%v / %m {label}')
+            # Qt's default size hint reserves space for a percentage only.
+            metrics = self.progress.fontMetrics()
+            digit = max('0123456789', key=metrics.horizontalAdvance)
+            widest = f'{digit * len(str(total))} / {total} {label}'
+            self.progress.setMinimumWidth(metrics.horizontalAdvance(widest) + 2 * metrics.height())
 
     def set_stage(self, key):
         for index, (stage_key, _) in enumerate(self.stage_names):
@@ -1047,7 +1061,6 @@ class CoronaWindow(QMainWindow):
 
     def finished(self, exit_code, exit_status):
         self.read_process(final=True)
-        self.progress.setRange(0, 100)
         self.cancel_button.setEnabled(False)
         self.cancel_button.hide()
         self.form_widget.setEnabled(True)
@@ -1062,7 +1075,7 @@ class CoronaWindow(QMainWindow):
                 and job.get('published_files')):
             self.import_button.setEnabled(False)
             self.resume_button.setEnabled(False)
-            self.status.setText('Checking published output files…')
+            self.show_activity('Checking published output files…')
             task = PublicationTask(job)
             self.publication_tasks.add(task)
             task.signals.finished.connect(self.publication_checked)
@@ -1085,6 +1098,7 @@ class CoronaWindow(QMainWindow):
         self.finish_job(task.job, self.process.exitCode())
 
     def finish_job(self, job, exit_code):
+        self.progress.setRange(0, 100)
         if job['status'] == 'completed':
             self.progress.setValue(100)
             self.progress.setFormat('Complete')

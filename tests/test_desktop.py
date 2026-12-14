@@ -542,6 +542,9 @@ def test_all_desktop_folder_fields_use_actual_directories(app, source, tmp_path,
     base = tmp_path/('Session\\A' if style == 'literal-backslash' else 'Session A')/'\u65e5\u98df 2026'
     work = base/'Temporary files'
     work.mkdir(parents=True)
+    # pytest itself may live inside the checkout's excluded Astro work tree.
+    # Model the session's separate work and input folders within this fixture.
+    monkeypatch.setattr('coronahdr.work_paths.work_exclusion_root', lambda artifacts=None: work)
     folders = {role: base/'Images'/role for role in ROLES}
     dialog = FolderDialog()
     for role, folder in folders.items():
@@ -698,6 +701,32 @@ def test_new_folder_job_has_no_separate_prominence_option(app, tmp_path, monkeyp
     dialog.close()
 
 
+@pytest.mark.parametrize('suffix', ['NEF', 'NRW', 'CR2', 'CR3', 'ARW'])
+def test_lights_folder_does_not_change_lunar_margin(app, tmp_path, monkeypatch, suffix):
+    from coronahdr import desktop_folders
+    (tmp_path/f'image.{suffix}').touch()
+    dialog = desktop_folders.FolderDialog()
+    monkeypatch.setattr(desktop_folders, 'choose_directory', lambda *args: str(tmp_path))
+    monkeypatch.setattr(dialog, 'offer_related', lambda path: None)
+    dialog.choose('light')
+    assert dialog.lunar_margin.value() == 0
+    dialog.lunar_margin.setValue(2)
+    dialog.choose('light')
+    assert dialog.lunar_margin.value() == 2
+    dialog.close()
+
+
+def test_new_stack_from_prepared_source_starts_at_zero(app, source):
+    root, review = source
+    report = json.loads((root/'report.json').read_text())
+    report['output'] = dict(lunar_margin_px=-2)
+    (root/'report.json').write_text(json.dumps(report))
+    window = CoronaWindow(str(root), str(review))
+    assert window.loaded_source == root
+    assert window.lunar_margin.value() == 0
+    window.close()
+
+
 def test_settings_load_into_editable_folder_dialog(app, tmp_path, monkeypatch):
     from coronahdr.desktop_jobs import create_folder_job
     from coronahdr.desktop_folders import FolderDialog
@@ -711,8 +740,10 @@ def test_settings_load_into_editable_folder_dialog(app, tmp_path, monkeypatch):
     monkeypatch.setattr(QFileDialog, 'getOpenFileName', lambda *args: (job['settings_path'], ''))
     dialog = FolderDialog()
     emitted = []
+    assert not dialog.temporary.text()
     dialog.settings_loaded.connect(lambda path, settings: emitted.append((path, settings)))
     dialog.load_settings()
+    assert Path(dialog.temporary.text()) == tmp_path.resolve()
     assert dialog.folders['light'].text() == str(lights)
     assert dialog.base_name.text() == 'Eclipse' and dialog.hdr_mode.currentData() == 'both'
     assert dialog.lunar_margin.value() == -2 and dialog.detect_hot_pixels.isChecked()
@@ -1424,15 +1455,17 @@ def test_directory_picker_selects_existing_folder(app, tmp_path):
 @pytest.mark.parametrize('kind', ['window', 'folders', 'recipe'])
 def test_desktop_labels_are_camera_neutral_and_controls_have_help(app, kind):
     from PySide6.QtWidgets import (QAbstractButton, QAbstractSpinBox, QComboBox,
-        QLabel, QLineEdit, QPlainTextEdit, QProgressBar, QScrollArea, QScrollBar, QSplitter, QTableWidget, QWidget)
+        QLabel, QLineEdit, QPlainTextEdit, QProgressBar, QScrollArea, QScrollBar, QSlider, QSplitter, QTableWidget, QWidget)
     from coronahdr.desktop_folders import FolderDialog
     widget = {'window': CoronaWindow, 'folders': FolderDialog, 'recipe': ImportDialog}[kind]()
     controls = (QAbstractButton, QAbstractSpinBox, QComboBox, QLabel,
-                QLineEdit, QPlainTextEdit, QProgressBar, QScrollArea, QScrollBar, QSplitter, QTableWidget)
+                QLineEdit, QPlainTextEdit, QProgressBar, QScrollArea, QScrollBar, QSlider, QSplitter, QTableWidget)
     for child in widget.findChildren(QWidget):
         if not isinstance(child, controls):
             continue
         assert child.toolTip(), (kind, type(child).__name__, child.objectName())
+        if isinstance(child, QComboBox):
+            assert all(child.itemData(i, Qt.ItemDataRole.ToolTipRole) for i in range(child.count()))
         if isinstance(child, (QLabel, QAbstractButton)):
             assert 'nikon' not in child.text().lower()
             assert 'canon' not in child.text().lower()
@@ -1440,6 +1473,12 @@ def test_desktop_labels_are_camera_neutral_and_controls_have_help(app, kind):
         assert all(widget.table.horizontalHeaderItem(i).toolTip() for i in range(widget.table.columnCount()))
         assert all(widget.method.itemData(i, Qt.ItemDataRole.ToolTipRole) for i in range(widget.method.count()))
         assert widget.findChild(QSplitter).handle(1).toolTip()
+        menu = widget.more_button.menu()
+        assert menu.toolTipsVisible()
+        assert all(action.toolTip() and action.toolTip() != action.text() for action in menu.actions())
+        assert 'hidden' in widget.hdr_preview.zoom_buttons[1.].toolTip()
+        assert 'nonlinear' in widget.hdr_preview.zoom_buttons[2.].toolTip()
+        assert 'validity mask' in widget.hdr_preview.export_button.toolTip()
     if kind == 'folders':
         assert all(widget.hdr_mode.itemData(i, Qt.ItemDataRole.ToolTipRole) for i in range(widget.hdr_mode.count()))
     widget.close()
@@ -1546,6 +1585,14 @@ def test_tooltip_rendering_wraps_controls_and_dropdown_items(app):
     index = view.model().index(2, 0)
     check(view.viewport(), view.visualRect(index).center(), index.data(Qt.ItemDataRole.ToolTipRole))
     dialog.hdr_mode.hidePopup()
+    window = CoronaWindow()
+    menu = window.more_button.menu()
+    menu.popup(dialog.mapToGlobal(dialog.rect().center()))
+    app.processEvents()
+    for action in (window.mask_action, window.seam_action):
+        check(menu, menu.actionGeometry(action).center(), action.toolTip())
+    menu.close()
+    window.close()
     handler.tip.hide()
     dialog.close()
 
@@ -1741,6 +1788,9 @@ def test_conservative_frame_table_allows_only_qualified_selection(app, monkeypat
         assert not table.item(0, 0).flags() & Qt.ItemFlag.ItemIsUserCheckable
         assert not table.item(2, 0).flags() & Qt.ItemFlag.ItemIsUserCheckable
         assert table.item(2, 7).text() == 'Radiometric disagreement'
+        assert all(table.horizontalHeaderItem(i).toolTip() for i in range(table.columnCount()))
+        assert 'Radiometric disagreement' in table.item(2, 7).toolTip()
+        assert 'reference' in table.item(0, 0).toolTip().lower()
         assert table.item(3, 0).checkState() == Qt.CheckState.Unchecked
         assert '5.0%' in table.item(3, 7).text()
         table.item(3, 0).setCheckState(Qt.CheckState.Checked)
@@ -1845,6 +1895,14 @@ def test_progress_names_stage_and_reports_current_activity(app, tmp_path):
     assert 'Step 2 of 4' in window.status.text() and 'scientific' in window.status.text()
     assert window.progress.value() == 200 and window.progress.maximum() == 500
     assert window.progress.format() == '%v / %m rows'
+    window.cancel_button.show()
+    window.show()
+    feed('HDR rows 4128:4224 of 4690\n')
+    app.processEvents()
+    assert window.progress.text() == '4224 / 4690 rows'
+    metrics = window.progress.fontMetrics()
+    assert window.progress.width() >= metrics.horizontalAdvance(window.progress.text()) + metrics.height()
+    assert window.progress.geometry().right() < window.cancel_button.geometry().left()
     feed('CORONAHDR_STAGE aesthetic\n')
     assert 'Step 3 of 4' in window.status.text()
     assert window.progress.minimum() == window.progress.maximum() == 0
@@ -1974,6 +2032,8 @@ def test_seam_inspector_loads_weights_and_toggles_native_overlay(app, tmp_path, 
     def inspect(dialog):
         dialog.show()
         dialog.go_to_peak()
+        assert 'orange' in dialog.show_overlay.toolTip().lower()
+        assert 'native' in dialog.native.toolTip().lower()
         checked.append((dialog.point, dialog.label.width(), dialog.overlay.pixelColor(47, 20).green()))
         dialog.show_overlay.setChecked(False)
         checked.append(dialog.label.pixmap().toImage().pixelColor(47, 20).green())
@@ -1987,3 +2047,24 @@ def test_seam_inspector_loads_weights_and_toggles_native_overlay(app, tmp_path, 
     assert window.seam_action.isEnabled()
     assert checked == [(dict(x=47, y=0, neighbor='right'), w, 80), 255]
     window.close()
+
+
+@pytest.mark.parametrize('role, name', [('light', 'preview.jpg'), ('bias', 'notes.txt'), ('flat', 'subfolder')])
+def test_folder_dialog_stops_before_creating_job(app, tmp_path, role, name):
+    from coronahdr.desktop_folders import FolderDialog
+    dialog = FolderDialog()
+    for key in {'light', role}:
+        folder = tmp_path/key
+        folder.mkdir()
+        (folder/'image.ARW').touch()
+        dialog.folders[key].setText(str(folder))
+    extra = tmp_path/role/name
+    if name == 'subfolder':
+        extra.mkdir()
+    else:
+        extra.touch()
+    dialog.temporary.setText(str(tmp_path))
+    dialog.submit()
+    assert name in dialog.status.text() and 'Processing cannot start' in dialog.status.text()
+    assert dialog.job is None and not (tmp_path/'HDR_output').exists()
+    dialog.close()

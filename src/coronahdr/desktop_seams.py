@@ -6,6 +6,7 @@ from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import QDialog, QHBoxLayout, QLabel, QPushButton, QScrollArea, QVBoxLayout
 
 from .quality import seam_metrics, stack_inputs
+from .desktop_style import scroll_tooltips
 
 
 def seam_images(folder):
@@ -58,6 +59,7 @@ class SeamTask(QRunnable):
 class SeamDialog(QDialog):
     def __init__(self, parent, images):
         super().__init__(parent)
+        self.setProperty('coronahdr_tooltips', True)
         self.original, self.overlay, stats = images
         self.point = stats['peak_from']
         self.setWindowTitle('Inspect exposure seams')
@@ -66,16 +68,22 @@ class SeamDialog(QDialog):
         controls = QHBoxLayout()
         layout.addLayout(controls)
         self.show_overlay = QPushButton('Orange overlay')
+        self.show_overlay.setToolTip('Stronger orange marks larger changes in the blend of frames between adjacent pixels. Switch it off to check whether a brightness edge is visible underneath.')
         self.show_overlay.setCheckable(True)
         self.show_overlay.setChecked(True)
         self.native = QPushButton('Actual pixels')
+        self.native.setToolTip('Switch between the fitted view and native resolution. Use the scrollbars to inspect neighboring pixels at full size.')
         self.native.setCheckable(True)
         peak = QPushButton('Peak share change')
+        peak.setToolTip('Jump to the largest change in frame contributions at native resolution. A large change alone does not establish a visible seam.')
         for button in (self.show_overlay, self.native, peak):
             controls.addWidget(button)
         self.area = QScrollArea()
+        self.area.setToolTip('Inspect the stretched green channel. The overlay and zoom affect this inspection only.')
+        scroll_tooltips(self.area, 'the native-resolution green channel')
         self.area.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.label = QLabel()
+        self.label.setToolTip(self.area.toolTip())
         self.area.setWidget(self.label)
         layout.addWidget(self.area, 1)
         p = self.point
@@ -85,6 +93,7 @@ class SeamDialog(QDialog):
         if limb and limb['pairs']:
             change = limb['peak_green']
             brightness = QPushButton('Peak limb brightness change')
+            brightness.setToolTip('Jump to the largest absolute green-channel difference between neighboring supported pixels near the lunar limb. Compare it with the orange overlay.')
             controls.addWidget(brightness)
             brightness.clicked.connect(lambda: self.focus_point(change))
             text += (f"  Limb 99th percentiles over {limb['pairs']:,} pairs: "
@@ -93,6 +102,7 @@ class SeamDialog(QDialog):
                      f"Largest green difference {change['difference']:,.1f} at x {change['x']}, "
                      f"y {change['y']} ({change['share_change']:.1%} share change).")
         legend = QLabel(text)
+        legend.setToolTip('The peak is the largest measured change. The 99th percentile is the value at or below which about 99% of measured pairs fall.')
         legend.setWordWrap(True)
         layout.addWidget(legend)
         self.show_overlay.toggled.connect(self.render_view)

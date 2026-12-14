@@ -168,6 +168,9 @@ def test_cleanup_dialog_lists_locations_and_selects_multiple_jobs(tmp_path, monk
     dialog = desktop_cleanup.CleanupDialog(None, str(tmp_path))
     dialog.scanned(scan_jobs([tmp_path]), None)
     assert dialog.locations.count() == 1 and dialog.table.rowCount() == 2
+    for column in range(dialog.table.columnCount()):
+        assert dialog.table.horizontalHeaderItem(column).toolTip()
+        assert dialog.table.item(0, column).toolTip()
     for row in range(2):
         dialog.table.item(row, 0).setCheckState(Qt.CheckState.Checked)
     assert dialog.delete_button.isEnabled()

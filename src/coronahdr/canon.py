@@ -8,7 +8,7 @@ from scipy.optimize import least_squares
 
 from .aesthetic_pipeline import mean4
 from .folder_import import discover
-from .raw import RAW_EXTENSIONS, camera_exif, decode_raw
+from .raw import FOLDER_RAW_EXTENSIONS, RAW_EXTENSIONS, camera_exif, decode_raw
 
 
 def lunar_disk(data):
@@ -55,10 +55,45 @@ def lunar_disk(data):
     return [float(cx*4+1.5), float(cy*4+1.5), float(radius*4)], residual
 
 
+def camera_identity(camera_family, paths, metadata):
+    """Keep an unverified detector identity local to one saved acquisition."""
+    from uuid import uuid4
+    from .decisions import ask
+
+    identities = {item.get('sensor_id') for item in metadata.values()}
+    if len(identities) != 1:
+        raise ValueError('Camera serials differ or are missing from some files. Separate acquisitions or supply an explicit recipe.')
+    models = set()
+    for item in metadata.values():
+        exif = item.get('source_exif', {})
+        make = (exif.get('Make') or '').strip().casefold()
+        model = (exif.get('Model') or '').strip()
+        if make and make.split()[0] != camera_family.casefold():
+            raise ValueError(f'Incompatible camera make for {camera_family} RAW files.')
+        if None in identities and (not make or not model):
+            raise ValueError('Missing body serial requires camera make and model. Supply explicit metadata in a recipe.')
+        if model:
+            models.add(model)
+    if len(models) > 1:
+        raise ValueError('Incompatible camera models. Separate acquisitions or supply an explicit recipe.')
+    if None not in identities:
+        return None, None
+    model = models.pop()
+    warning = f'{model} body serial unavailable. Camera identity is unverified and limited to this acquisition.'
+    if any(role != 'light' for role in paths):
+        confirm = 'Confirm same camera'
+        if ask(warning + ' Did all lights and calibration frames come from the same camera body?',
+               ['Stop', confirm], 'Stop') != confirm:
+            raise ValueError('Calibration without a serial requires same-camera confirmation or an explicit recipe.')
+        warning += ' User confirmed the same body for calibration.'
+    print(f'WARNING: {warning}', flush=True)
+    return f'{model} unverified acquisition {uuid4().hex}', warning
+
+
 def canon_recipe(folders, work, camera_family='Canon'):
     paths = {role: [p for p in discover(folder, work) if p.suffix.lower() in RAW_EXTENSIONS]
              for role, folder in folders.items() if folder}
-    extensions = {'Canon': ('.cr2', '.cr3'), 'Nikon': ('.nef', '.nrw')}[camera_family]
+    extensions = FOLDER_RAW_EXTENSIONS[camera_family]
     if any(p.suffix.lower() not in extensions for items in paths.values() for p in items):
         raise ValueError(f'Keep {camera_family} and other camera RAWs in separate acquisition folders')
     if not paths.get('light'):
@@ -66,7 +101,12 @@ def canon_recipe(folders, work, camera_family='Canon'):
     for role, items in paths.items():
         if not items:
             raise ValueError(f'No {camera_family} RAW files in selected {role} folder')
-    reference_metadata = camera_exif(paths['light'][0])
+    metadata_by_path = {path: camera_exif(path) for items in paths.values() for path in items}
+    local_id, warning = camera_identity(camera_family, paths, metadata_by_path)
+    if local_id:
+        for metadata in metadata_by_path.values():
+            metadata['sensor_id'] = local_id
+    reference_metadata = metadata_by_path[paths['light'][0]]
     group_keys = ('sensor_id', 'iso', 'aperture', 'focal_length_mm')
     if any(key not in reference_metadata for key in group_keys):
         raise ValueError(f'{camera_family} camera identity, ISO, aperture and focal length are required; supply explicit metadata in a recipe')
@@ -74,11 +114,13 @@ def canon_recipe(folders, work, camera_family='Canon'):
     entries, calibration, disks, exposures = [], {}, [], []
     for role, items in paths.items():
         for path in items:
-            metadata = camera_exif(path)
+            metadata = metadata_by_path[path]
             keys = group_keys if role in ('light', 'flat') else ('sensor_id', 'iso')
             if any(metadata.get(key) != group[key] for key in keys):
                 raise ValueError(f'Incompatible {camera_family} {role} acquisition: {path}')
             overrides = dict(state='linear_cfa', role=role)
+            if local_id:
+                overrides['sensor_id'] = local_id
             if role == 'light':
                 data, _ = decode_raw(path)
                 disk, residual = lunar_disk(data)
@@ -99,10 +141,13 @@ def canon_recipe(folders, work, camera_family='Canon'):
     high = np.ceil(np.max([[x+4*r, y+4*r] for x, y, r in disks], axis=0)).astype(int)
     low = np.maximum(low, 0); high = np.minimum(high, shape[::-1])
     roi = [int(low[0]), int(low[1]), int(high[0]-low[0]), int(high[1]-low[1])]
-    return dict(camera_family=camera_family, method='weighted', reference=int(np.argsort(exposures)[len(exposures)//2]),
+    recipe = dict(camera_family=camera_family, method='weighted', reference=int(np.argsort(exposures)[len(exposures)//2]),
         max_shift=1024, frames=entries, calibration=calibration,
         processing=dict(mode='disk', tile_rows=96, registration_bin=4,
                         registration_roi_xywh=roi, canvas='union', rejection_policy='exclude'))
+    if warning:
+        recipe['camera_identity_warning'] = warning
+    return recipe
 
 
 def prepare_canon(folders, work, output, camera_family='Canon', *, resume_from=None):
