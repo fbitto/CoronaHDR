@@ -295,32 +295,87 @@ def export_map(path, array, metadata, dtype='float32'):
         fits.PrimaryHDU(np.asarray(array, dtype=dtype), header).writeto(path)
 
 
-def accumulate_tiled(frames, shifts, origin, shape, output, work, rows, radiance_correction=None):
+def coverage_summary(folder):
+    """Unresolved clipping is a subset of gaps. Lunar means any input lunar mask."""
+    from astropy.io import fits
+    missing = fits.getdata(folder/'support.fits') == 0
+    clipped = fits.getdata(folder/'unresolved_saturation.fits') > 0
+    if clipped.shape != missing.shape or np.any(clipped & ~missing):
+        raise ValueError('Saturation and support masks disagree')
+    lunar = 0
+    overlap = None
+    if (folder/'lunar.fits').is_file():
+        moon = fits.getdata(folder/'lunar.fits') > 0
+        if moon.shape != missing.shape:
+            raise ValueError('Lunar and support mask dimensions disagree')
+        lunar = int(np.count_nonzero(missing & moon))
+        overlap = int(np.count_nonzero(clipped & moon))
+    gaps = int(missing.sum())
+    saturated = int(clipped.sum())
+    return dict(total_pixels=missing.size, valid_fraction=1-gaps/missing.size,
+                unsupported_lunar=lunar, unsupported_outside_lunar=gaps-lunar,
+                unresolved_saturation=saturated, unresolved_saturation_lunar=overlap,
+                unresolved_saturation_outside_lunar=None if overlap is None else saturated-overlap)
+
+
+def _aligned_inputs(frames, shifts, origin, start, end, width, share_entry, limb_disk):
+    """Stream default inputs. Buffer only masks and weights for joint share entry."""
+    buffered = []
+    distance = None
+    if limb_disk is not None:
+        cx, cy, radius = limb_disk
+        yy, xx = np.ogrid[start:end, :width]
+        distance = np.hypot(yy+origin[0]-cy, xx+origin[1]-cx)-radius
+        share_entry = np.any(np.abs(distance) < 12)
+    for frame, displacement in zip(frames, shifts):
+        delta = np.asarray(displacement, dtype=float).copy()
+        if delta.shape == (3, 3):
+            delta[:2, 2] -= origin
+        else:
+            delta -= origin
+        sample = _band_sampler(frame.data.shape[:2], delta, start, end, width)
+        masks = {}
+        for key in ('coverage', 'lunar', 'saturation', 'low_signal', 'defective'):
+            sampled = sample(frame.auxiliary[key])
+            masks[key] = sampled >= 1-1e-9 if key == 'coverage' else sampled > 1e-9
+        valid = masks['coverage'] & ~(masks['lunar'] | masks['saturation'] | masks['low_signal'] | masks['defective'])
+        w = sample(frame.auxiliary['soft_weight'])
+        w[~valid] = 0
+        if not share_entry:
+            yield frame, masks, w, sample
+        else:
+            entry = np.clip(sample(frame.auxiliary['entry']), 0, 1)
+            buffered.append((frame, masks, w, entry, delta))
+        del sample
+    if share_entry:
+        from .aesthetic import adaptive_limb_weights, exposure_shares
+        weights = np.stack([v[2] for v in buffered])
+        entry = np.stack([v[3] for v in buffered])
+        shares = (exposure_shares(weights, entry) if distance is None else
+                  adaptive_limb_weights(weights, entry, distance))
+        for (frame, masks, _, _, delta), w in zip(buffered, shares):
+            yield frame, masks, w, _band_sampler(frame.data.shape[:2], delta, start, end, width)
+
+
+def accumulate_tiled(frames, shifts, origin, shape, output, work, rows, radiance_correction=None, *, share_entry=False, limb_disk=None):
     channels = frames[0].data.shape[2:] if frames[0].data.ndim == 3 else ()
     master = mapped(work/'master.npy', (*shape, *channels), np.float32)
     names = ('coverage', 'lunar', 'saturation', 'low_signal', 'defective', 'contributions', 'support', 'unresolved_saturation', 'weight')
     maps = {key: mapped(work/f'aggregate_{key}.npy', shape, np.float64 if key == 'weight' else np.uint32) for key in names}
-    for start, end in bands(shape[0], rows):
+    if share_entry:
+        tiles = ((y, min(y+rows, shape[0])) for y in range(0, shape[0], rows))
+    else:
+        tiles = bands(shape[0], rows)
+    for start, end in tiles:
         numerator = np.zeros((end-start, shape[1], *channels))
         counts = {key: np.zeros((end-start, shape[1]), np.uint32) for key in names if key != 'weight'}
         weight = np.zeros((end-start, shape[1]))
         eligible = np.zeros_like(weight, np.uint32)
         unsaturated = np.zeros_like(eligible)
-        for index, (frame, displacement) in enumerate(zip(frames, shifts)):
-            if np.asarray(displacement).shape == (3,3):
-                delta=np.array(displacement,copy=True);delta[:2,2]-=origin
-            else:
-                delta = np.asarray(displacement)-origin
-            sample = _band_sampler(frame.data.shape[:2], delta, start, end, shape[1])
-            masks = {}
-            for key in ('coverage', 'lunar', 'saturation', 'low_signal', 'defective'):
-                sampled = sample(frame.auxiliary[key])
-                masks[key] = sampled >= 1-1e-9 if key == 'coverage' else sampled > 1e-9
-                counts[key] += masks[key]
-            valid = masks['coverage'] & ~(masks['lunar'] | masks['saturation'] | masks['low_signal'] | masks['defective'])
-            # Sample precomputed source reliability; never derive saturation from a transformed RGB value.
-            w = sample(frame.auxiliary['soft_weight'])
-            w[~valid] = 0
+        inputs = _aligned_inputs(frames, shifts, origin, start, end, shape[1], share_entry, limb_disk)
+        for index, (frame, masks, w, sample) in enumerate(inputs):
+            for key, mask in masks.items():
+                counts[key] += mask
             values = sample(frame.data)
             values /= frame.scale
             del sample

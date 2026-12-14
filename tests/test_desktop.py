@@ -1492,7 +1492,9 @@ def test_about_window_shows_credits_and_project_links(app):
     window = CoronaWindow()
     window.show()
     app.processEvents()
-    assert [action.text() for action in window.more_button.menu().actions()] == ['Resume / revise…', 'Clean up temporary data…', 'About CoronaHDR', 'Inspect lunar coverage']
+    assert [action.text() for action in window.more_button.menu().actions()] == [
+        'Resume / revise…', 'Clean up temporary data…', 'About CoronaHDR',
+        'Inspect lunar coverage', 'Inspect exposure seams…']
     window.about_button.click()
     app.processEvents()
     dialog = next(child for child in window.findChildren(QDialog) if child.windowTitle() == 'About CoronaHDR')
@@ -1856,7 +1858,7 @@ def test_more_menu_opens_about_window(app):
     from PySide6.QtWidgets import QDialog
     window = CoronaWindow()
     window.show()
-    window.more_button.menu().actions()[-2].trigger()
+    next(a for a in window.more_button.menu().actions() if a.text() == 'About CoronaHDR').trigger()
     app.processEvents()
     dialog = next(child for child in window.findChildren(QDialog) if child.windowTitle() == 'About CoronaHDR')
     assert dialog.isVisible()
@@ -1950,4 +1952,38 @@ def test_tooltip_reuses_popup_and_dismisses_without_native_tooltip(app, monkeypa
         assert handler.tip is original_popup and handler.tip.isVisible()
     QApplication.sendEvent(target, QEvent(QEvent.Type.Leave))
     assert not handler.tip.isVisible()
+    window.close()
+
+def test_seam_inspector_loads_weights_and_toggles_native_overlay(app, tmp_path, monkeypatch):
+    from astropy.io import fits
+    from PySide6.QtCore import QEventLoop, QTimer
+    from coronahdr.desktop_seams import SeamDialog
+    h, w = 48, 96
+    report = dict(accepted_indices=[0, 1], reference=0, inputs=[dict(metadata={}), dict(metadata={})],
+                  output=dict(method='aesthetic_weighted_empirical', shape_yx=[h, w]))
+    (tmp_path/'report.json').write_text(json.dumps(report))
+    fits.writeto(tmp_path/'master.fits', np.ones((3, h, w), np.float32))
+    for i in range(2):
+        folder = tmp_path/f'frame_{i:03d}'
+        folder.mkdir()
+        weight = (np.indices((h, w))[1]//48 == i).astype(np.float32)
+        fits.writeto(folder/'weight.fits', weight)
+    window = CoronaWindow()
+    loop = QEventLoop()
+    checked = []
+    def inspect(dialog):
+        dialog.show()
+        dialog.go_to_peak()
+        checked.append((dialog.point, dialog.label.width(), dialog.overlay.pixelColor(47, 20).green()))
+        dialog.show_overlay.setChecked(False)
+        checked.append(dialog.label.pixmap().toImage().pixelColor(47, 20).green())
+        dialog.close()
+        loop.quit()
+    monkeypatch.setattr(SeamDialog, 'exec', inspect)
+    monkeypatch.setattr('coronahdr.desktop.choose_directory', lambda *args: str(tmp_path))
+    window.seam_action.trigger()
+    QTimer.singleShot(10000, loop.quit)
+    loop.exec()
+    assert window.seam_action.isEnabled()
+    assert checked == [(dict(x=47, y=0, neighbor='right'), w, 80), 255]
     window.close()

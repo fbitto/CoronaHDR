@@ -12,7 +12,7 @@ def fit_green_gain(reference, moving, mask):
     return float(diagnostic['parameters'][1][0]), diagnostic
 
 
-def feather_reliability(reliability, eligible, width=64, weight_sigma=0):
+def feather_reliability(reliability, eligible, width=64, weight_sigma=0, *, entry=None):
     """Taper source reliability toward geometry, lunar and saturation boundaries."""
     if not np.isfinite(width) or width <= 0 or reliability.shape != eligible.shape:
         raise ValueError('Feathering requires matching masks and a positive width')
@@ -37,7 +37,48 @@ def feather_reliability(reliability, eligible, width=64, weight_sigma=0):
         dy = ny - np.arange(start+1, end+1, dtype=float)[:, None]
         dx = nx - x
         u = np.clip(np.sqrt(dy*dy + dx*dx)/width, 0, 1)
-        result[start:end] = reliability[start:end]*(u*u*(3-2*u))
+        taper = u*u*(3-2*u)
+        if entry is not None:
+            entry[start:end] = taper
+        result[start:end] = reliability[start:end]*taper
+    return result
+
+
+def exposure_shares(weights, entry):
+    """Split each interval of the taper among frames reaching that level."""
+    if (weights.shape != entry.shape or not np.isfinite(weights).all() or
+            not np.isfinite(entry).all() or np.any(weights < 0) or
+            np.any((entry < 0) | (entry > 1))):
+        raise ValueError('Invalid exposure weights or entry levels')
+    levels = np.where(weights > 0, entry, 0.)
+    order = np.argsort(levels, axis=0)
+    levels = np.take_along_axis(levels, order, axis=0)
+    base = np.take_along_axis(weights, order, axis=0).astype(float)
+    np.divide(base, levels, out=base, where=levels > 0)
+    # Suffix sums avoid cancellation when the dominant exposure leaves first.
+    remaining = np.cumsum(base[::-1], axis=0)[::-1]
+    intervals = np.diff(levels, axis=0, prepend=0.)
+    np.divide(intervals, remaining, out=intervals, where=remaining > 0)
+    shares = base * np.cumsum(intervals, axis=0)
+    np.divide(shares, levels[-1], out=shares, where=levels[-1] > 0)
+    result = np.empty_like(shares)
+    np.put_along_axis(result, order, shares, axis=0)
+    return result
+
+
+def adaptive_limb_weights(weights, entry, distance):
+    """Temper dominant shares near the limb, retaining total reliability and gaps."""
+    taper = np.clip(1 - np.abs(distance)/12, 0, 1)
+    taper = taper*taper*(3-2*taper)
+    active = taper > 0
+    result = weights.copy()
+    if active.any():
+        base = weights[:, active]
+        # Experimental exponent selected on the Nikon stack. No image smoothing.
+        shares = exposure_shares(base, entry[:, active])**0.6
+        total = shares.sum(axis=0)
+        shares *= base.sum(axis=0)/np.where(total > 0, total, 1)
+        result[:, active] = base*(1-taper[active]) + shares*taper[active]
     return result
 
 

@@ -36,7 +36,40 @@ uv run --locked python build-portable.py dist\release
 
 Distribute the whole dist\release\CoronaHDR folder or the self-extracting dist\release\CoronaHDR.exe. The latter needs space in the Windows temporary directory for the extracted runtime. Windows copies legacy job results into the destination, so allow space for a second copy.
 
+The release workflow also prepares a Windows ZIP. When available, extract the whole archive once and launch `CoronaHDR/CoronaHDR.exe` from the extracted folder for faster repeated startup. Keep the adjacent runtime directory intact. Use a fresh directory when upgrading.
+
 If you do not already have Python 3.14.8, follow the [uv Python installation instructions](https://docs.astral.sh/uv/guides/install-python/). For command-line help, run `uv run coronahdr --help`.
+
+## Outer-corona preview
+
+Enable **AEL corona filters**, check the geometry, then select **Outer corona**. At Fit or 50%, switch it on and off with the strength slider unchanged. The slider scales all enabled layers together. Native 100% and 200% views remain unfiltered. The enhancement is off by default and affects only the filtered preview and nonlinear export.
+
+CoronaHDR compares smoothed log brightness at the same reference radius, looking 10° and 20° in both directions. The added contrast fades in between two and three reference radii. It fades out where a comparison lacks sufficient coverage. The reference center and radius may come from the lunar fit, so review them carefully. Broad sky gradients, calibration residuals and dark flanks beside bright structures can become more visible. This is a display aid for broad structure and cannot establish the presence of faint streamers.
+
+## Checking an aesthetic stack
+
+In the desktop app, use **More → Inspect exposure seams** and choose the aesthetic result folder. For a job with two outputs, choose its aesthetic subfolder. The inspection needs the retained per-frame weights. An exported TIFF alone cannot show exposure changes.
+
+Toggle **Orange overlay** to compare changing frame contributions with the green channel. Brighter orange means a larger change to the right or below. **Actual pixels** shows the native resolution. **Peak share change** and **Peak limb brightness change** jump to the two measurements independently. The second button appears when supported neighbors exist in the reference limb band.
+
+Run these checks on an aesthetic result folder containing `report.json`, `master.fits`, the aggregate FITS masks and each `frame_NNN/weight.fits`. They print JSON and leave the images unchanged.
+
+```bash
+uv run coronahdr audit RESULT
+uv run coronahdr audit RESULT --cache PREPARATION_WORK
+```
+
+The clipping counts split unresolved saturation by overlap with any transformed lunar mask. These are subsets of unsupported pixels. The seam check measures the fraction of frame shares redistributed between neighboring supported pixels. A value of 1 means complete turnover. Inspect the reported zero-based location in the linear master before concluding there is a visible seam.
+
+When the reference frame has a fitted lunar disk, `seams.limb` compares supported neighbors within 12 pixels outside that disk. It reports the 99th percentiles of frame share turnover and absolute green-channel brightness differences in linear master units. Compare runs with matching geometry and intensity scales. Real gradients and noise can raise the brightness statistic even when frame shares change smoothly.
+
+For detail checks, point `--cache` at the retained directory containing `prepared_000` and its siblings. The check pairs frames of equal exposure, omits unmatched frames, and compares disjoint groups using green-channel Gaussian differences at 1–2 and 3–6 pixels. It reports median sector correlations at three lunar radii. Null means insufficient usable sectors. The groups share calibration, transforms and empirical fits. A weak correlation cannot distinguish blur from poor signal.
+
+To experiment with gradual exposure changes, add `--share-entry` to `uv run coronahdr aesthetic SOURCE --geometry-review REVIEW.json --output NEW_RESULT`. This CLI-only option divides each taper interval among eligible frames in proportion to their untapered reliability. Exported frame weights become normalized shares and aggregate weight is approximately one wherever supported. Compare against the default with identical geometry, frame selection and margin. The experiment needs additional disk space and processing time. It does not fill gaps or alter scientific processing.
+
+For a localized experiment, use `--adaptive-limb` instead of `--share-entry`. This requires a fitted reference disk. Within 12 pixels on either side of the fitted limb, the algorithm raises normalized shares to the power 0.6, renormalizes them to the original total weight and blends back to standard weighting with a smooth cubic taper. It leaves unsupported samples excluded. The exponent and width were selected on one Nikon sequence. Lower gradients can also indicate lost real contrast. Inspect the result before using it.
+
+With `--cache`, the audit also reports `detail.outer_radial` at 2.85 and 4.65 lunar radii. For each usable sector it measures agreement along 73-pixel radial segments, removes broad angular trends and compares the aligned profiles with two profiles offset by 24 pixels in either direction along the arc. Compare the paired sector scores and the number above control. Weak agreement does not establish whether faint streamers were blurred. The control is descriptive and has no significance threshold.
 
 ## Quick start
 

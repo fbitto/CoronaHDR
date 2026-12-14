@@ -206,6 +206,65 @@ def preview_filter_context(path, temporary=None):
                     coverage=None, count=1, moon=moon, sun=moon, margin=None, approximate=True)
 
 
+def outer_contrast(image, coverage, context):
+    """Broad angular contrast at constant radius, with paired support on both sides."""
+    import cv2
+    from scipy.ndimage import map_coordinates
+    h, w = image.shape[:2]
+    cx, cy, radius = context['sun']
+    if not np.isfinite([cx, cy, radius]).all() or radius <= 0:
+        raise ValueError('Outer corona requires a positive radius and finite center')
+    # Area averaging before the blur prevents native pixel noise aliasing into
+    # broad features. Use the same sampling grid for preview and export.
+    scale = min(1., 1400/max(h, w))
+    size = max(1, round(w*scale)), max(1, round(h*scale))
+    sx, sy = size[0]/w, size[1]/h
+    mx, my, mr = context['moon']
+    field = np.zeros((h, w), np.float32)
+    observed = np.empty((h, w), np.uint8)
+    for start in range(0, h, 128):
+        end = min(start+128, h)
+        patch = np.asarray(image[start:end], dtype=np.float32)
+        lum = patch if patch.ndim == 2 else (patch[..., 0]+2*patch[..., 1]+patch[..., 2])/4
+        yy, xx = np.ogrid[start:end, :w]
+        good = (np.isfinite(lum) & (lum > 0) & (coverage[start:end] >= .5*context['count'])
+                & ((xx-mx)**2+(yy-my)**2 > (mr+context['margin'])**2))
+        observed[start:end] = good
+        np.log(lum, out=field[start:end], where=good)
+
+    def smooth(data):
+        small = cv2.resize(data, size, interpolation=cv2.INTER_AREA)
+        return cv2.GaussianBlur(small, (0, 0), max(1., .18*radius*sx),
+                                sigmaY=max(1., .18*radius*sy), borderType=cv2.BORDER_CONSTANT)
+
+    support = smooth(observed.astype(np.float32))
+    values = smooth(field)/np.maximum(support, 1e-6)
+    del field
+    yy, xx = np.ogrid[:size[1], :size[0]]
+    x = ((xx+.5)/sx-.5-cx).astype(np.float32)
+    y = ((yy+.5)/sy-.5-cy).astype(np.float32)
+    residual = np.zeros_like(values)
+    confidence = support.copy()
+    for angle in np.deg2rad([-20., -10., 10., 20.]):
+        c, s = np.float32(np.cos(angle)), np.float32(np.sin(angle))
+        u = ((cx+.5+x*c-y*s)*sx-.5).astype(np.float32)
+        v = ((cy+.5+x*s+y*c)*sy-.5).astype(np.float32)
+        residual += (values-map_coordinates(values, [v, u], order=1))*.25
+        confidence = np.minimum(confidence, map_coordinates(support, [v, u], order=1))
+    # Truncated blur kernels on a steep radial falloff can create false arcs.
+    t = np.clip((confidence-.999)/.001, 0, 1)
+    contrast = np.tanh(residual/.012)*t*t*(3-2*t)
+    layer = cv2.resize(contrast, (w, h), interpolation=cv2.INTER_LINEAR)
+    for start in range(0, h, 128):
+        end = min(start+128, h)
+        yy, xx = np.ogrid[start:end, :w]
+        fade = np.clip(np.hypot(xx-cx, yy-cy)/radius-2, 0, 1)
+        part = layer[start:end]
+        part[:] = .5 + .5*part*fade*fade*(3-2*fade)
+        part[(observed[start:end] == 0) | (fade == 0)] = np.nan
+    return layer
+
+
 def image_filter_layers(image, context, max_side=None):
     """Calculate layers at native size, or a reduced size for responsive inspection."""
     import cv2
@@ -260,6 +319,8 @@ def image_filter_layers(image, context, max_side=None):
             valid &= (coverage >= .5*context['count']) & ((x-mx)**2+(y-my)**2 > (radius+context['margin'])**2)
             layers = [(cv2.resize(np.nan_to_num(layer, nan=.5), (width, height), interpolation=cv2.INTER_LINEAR), mode, opacity)
                       for layer, mode, opacity in layers]
+        if context.get('outer_corona'):
+            layers.append((outer_contrast(image, coverage, context), 'overlay', .45))
         return valid, layers
 
 

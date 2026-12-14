@@ -29,7 +29,8 @@ def test_rejects_invalid_coverage_and_geometry():
         filter_layers(image, np.ones((8, 8)), (4, 4, 2), (4, 4, 2), -1)
 
 
-def test_filter_preview_and_full_export_match_and_keep_source(tmp_path):
+@pytest.mark.parametrize('outer', [False, True])
+def test_filter_preview_and_full_export_match_and_keep_source(tmp_path, outer):
     import hashlib
     import tifffile
     from astropy.io import fits
@@ -45,6 +46,8 @@ def test_filter_preview_and_full_export_match_and_keep_source(tmp_path):
     coverage = tmp_path/'coverage.fits'
     fits.PrimaryHDU(np.ones((192, 192), dtype='u1')).writeto(coverage)
     options = dict(coverage=str(coverage), count=1, moon=(96, 96, 25), sun=(96, 96, 25), margin=4, strength=.8)
+    if outer:
+        options['outer_corona'] = True
     levels = dict(exposure=0., black=0., white=1., midtones=.5, saturation=1.)
     preview, _, _, _ = render_preview(source, levels=levels, filter_config=options)
     receipt = analyze(source)
@@ -56,6 +59,27 @@ def test_filter_preview_and_full_export_match_and_keep_source(tmp_path):
         assert np.max(np.abs(np.array([shown.red(), shown.green(), shown.blue()])-np.rint(exported[y0, x0].astype(float)*255/65535))) <= 1
     assert np.all(exported[96, 96] == 0)
     assert hashlib.sha256(source.read_bytes()).hexdigest() == digest
+
+
+def test_outer_contrast_preserves_inner_disk_and_rejects_missing_neighbors():
+    from coronahdr.corona_filters import outer_contrast
+    y, x = np.ogrid[-200:201, -200:201]
+    r = np.hypot(y, x)
+    context = dict(count=2, moon=(200, 200, 40), sun=(200, 200, 40), margin=4)
+    coverage = np.full(r.shape, 2)
+    uniform = 1/(1+r)
+    layer = outer_contrast(uniform, coverage, context)
+    assert np.isnan(layer[r <= 80]).all()
+    assert np.nanmax(abs(layer-.5)) < .005
+    streamer = uniform*(1+.2*np.exp(-.5*(y/6)**2))
+    enhanced = outer_contrast(streamer, coverage, context)
+    assert enhanced[200, 350] > .8
+    coverage[214:229, 342:358] = 0
+    protected = outer_contrast(streamer, coverage, context)
+    assert np.isnan(protected[220, 350])
+    assert protected[200, 350] == .5
+    streamer[coverage == 0] = 1e6
+    np.testing.assert_array_equal(protected, outer_contrast(streamer, coverage, context))
 
 
 def test_context_requires_verified_master_and_lunar_coverage(tmp_path):

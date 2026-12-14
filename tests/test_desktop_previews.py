@@ -184,6 +184,9 @@ def test_filter_controls_config_and_native_zoom():
                                  sun=(10, 10, 5), margin=2)
     widget.filter_strength.setValue(35)
     assert widget.filter_options()['strength'] == .35
+    assert not widget.filter_options()['outer_corona']
+    widget.outer_corona.setChecked(True)
+    assert widget.filter_options()['outer_corona']
     widget.set_zoom(1.)
     assert 'filters are hidden' in widget.notice.text()
     widget.filter_checkbox.setChecked(False)

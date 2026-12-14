@@ -390,27 +390,19 @@ def run_folders(job_path):
         preview_ready('corona', Path(job['result'])/'master.tiff')
     if set(accepted)-set(included):
         warn(f'{len(set(accepted)-set(included))} additional frames rejected by radiometric quality checks.')
-    from astropy.io import fits
-    import numpy as np
+    from .streaming import coverage_summary
     folder = Path(job['result'])
-    with fits.open(folder/'support.fits', memmap=True) as hdus:
-        missing = hdus[0].data == 0
-    with fits.open(folder/'unresolved_saturation.fits', memmap=True) as hdus:
-        saturated = int(np.count_nonzero(hdus[0].data))
-    lunar = 0
-    if (folder/'lunar.fits').is_file():
-        with fits.open(folder/'lunar.fits', memmap=True) as hdus:
-            if hdus[0].data.shape != missing.shape:
-                raise ValueError('Lunar and support mask dimensions disagree')
-            lunar = int(np.count_nonzero(missing & (hdus[0].data > 0)))
-    outside = int(missing.sum()) - lunar
-    valid = 1 - (lunar + outside) / missing.size
-    result['coverage_summary'] = dict(total_pixels=missing.size, valid_fraction=valid,
-        unsupported_lunar=lunar, unsupported_outside_lunar=outside, unresolved_saturation=saturated)
-    print(f'Valid coverage {valid:.3%}; lunar-region gaps {lunar}; other gaps {outside}; '
-          f'unresolved saturation {saturated}', flush=True)
+    summary = result['coverage_summary'] = coverage_summary(folder)
+    outside = summary['unsupported_outside_lunar']
+    saturated = summary['unresolved_saturation']
+    print(f"Valid coverage {summary['valid_fraction']:.3%}; lunar-region gaps {summary['unsupported_lunar']}; "
+          f"other gaps {outside}; unresolved saturation {saturated}", flush=True)
     if saturated:
-        warn(f'{saturated} pixels saturated in every eligible observation; no values invented.')
+        overlap = summary['unresolved_saturation_lunar']
+        location = ('lunar mask unavailable' if overlap is None else
+                    f'{overlap} overlap lunar masks, {saturated-overlap} outside')
+        warn(f'{saturated} pixels saturated in every eligible observation ({location}). '
+             'These pixels are included in the gap counts.')
     if outside:
         warn(f'{outside} pixels without valid observations outside lunar masks; consult the support mask.')
     for message in result.get('warnings', []):

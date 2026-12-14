@@ -356,6 +356,13 @@ class HDRPreview(QWidget):
         self.filter_strength.valueChanged.connect(lambda value: self.filter_value.setText(f'{value}%'))
         filter_row.addWidget(self.filter_value)
         filter_layout.addLayout(filter_row)
+        self.outer_corona = QCheckBox('Outer corona')
+        self.outer_corona.setToolTip('Enhance broad angular contrast beyond two reference radii. '
+                                     'Background gradients can also become more visible.')
+        self.outer_corona.setEnabled(False)
+        self.filter_checkbox.toggled.connect(self.outer_corona.setEnabled)
+        self.outer_corona.toggled.connect(lambda _: self.refresh() if self.filter_context else None)
+        filter_layout.addWidget(self.outer_corona)
         self.views, self.labels, self.sliders, self.titles = {}, {}, {}, {}
         for role, title in [('corona', 'HDR')]:
             row = QHBoxLayout()
@@ -497,6 +504,7 @@ class HDRPreview(QWidget):
             return
         self.filter_checkbox.setChecked(False)
         self.filter_context = None
+        self.outer_corona.setChecked(False)
         self.crop = None
         self.preview_identity = None
         self.labels[role].selecting_crop = False
@@ -539,7 +547,8 @@ class HDRPreview(QWidget):
     def filter_options(self):
         if not self.filter_checkbox.isChecked() or self.filter_context is None:
             return None
-        return dict(self.filter_context, strength=self.filter_strength.value()/100)
+        return dict(self.filter_context, strength=self.filter_strength.value()/100,
+                    outer_corona=self.outer_corona.isChecked())
 
     def filter_toggled(self, enabled):
         self.filter_setup_generation += 1
