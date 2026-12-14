@@ -1492,7 +1492,9 @@ def test_about_window_shows_credits_and_project_links(app):
     window = CoronaWindow()
     window.show()
     app.processEvents()
-    assert [action.text() for action in window.more_button.menu().actions()] == ['Resume / revise…', 'Clean up temporary data…', 'About CoronaHDR', 'Inspect lunar coverage']
+    assert [action.text() for action in window.more_button.menu().actions()] == [
+        'Resume / revise…', 'Clean up temporary data…', 'About CoronaHDR',
+        'Inspect lunar coverage', 'Inspect exposure seams…']
     window.about_button.click()
     app.processEvents()
     dialog = next(child for child in window.findChildren(QDialog) if child.windowTitle() == 'About CoronaHDR')
@@ -1856,7 +1858,7 @@ def test_more_menu_opens_about_window(app):
     from PySide6.QtWidgets import QDialog
     window = CoronaWindow()
     window.show()
-    window.more_button.menu().actions()[-2].trigger()
+    next(a for a in window.more_button.menu().actions() if a.text() == 'About CoronaHDR').trigger()
     app.processEvents()
     dialog = next(child for child in window.findChildren(QDialog) if child.windowTitle() == 'About CoronaHDR')
     assert dialog.isVisible()
