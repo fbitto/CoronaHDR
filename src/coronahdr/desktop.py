@@ -202,6 +202,7 @@ def about_text():
     return f'''<h2>CoronaHDR {escape(version)}</h2>
         <p>Creates linear HDR masters from total solar eclipse images.</p>
         <p>Author: Francisco Bitto</p>
+        <p>Contributor: OpenAI Codex assisted with implementation, testing, documentation and release preparation.</p>
         <p>CoronaHDR was developed using Agentic Eclipse Library by Pere Guerra Serra. Experimental registration and corona filters include AEL code under the MIT license:<br/>
         <a href="https://github.com/PeterWar/Agentic-Eclipse-Library">https://github.com/PeterWar/Agentic-Eclipse-Library</a></p>
         <p>After stacking, you can continue processing your image with Francisco Bitto’s

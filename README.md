@@ -4,7 +4,11 @@ CoronaHDR is a desktop application for creating linear HDR masters from brackete
 
 **Start here** · [Desktop tutorial](#desktop-tutorial) · [Which frames should I include?](#review-frame-alignment) · [What does this warning mean?](#warnings-and-decisions) · [If processing stops](#if-processing-stops)
 
-**Author:** Francisco Bitto. CoronaHDR was developed using [Agentic Eclipse Library (AEL)](https://github.com/PeterWar/Agentic-Eclipse-Library) by Pere Guerra Serra.
+**Author:** Francisco Bitto
+
+**Contributor:** OpenAI Codex assisted with implementation, testing, documentation and release preparation.
+
+CoronaHDR was developed using [Agentic Eclipse Library (AEL)](https://github.com/PeterWar/Agentic-Eclipse-Library) by Pere Guerra Serra.
 
 > **Recommended workflow:** For eclipse calibration, stacking and coronal filtering, use [Agentic Eclipse Library](https://github.com/PeterWar/Agentic-Eclipse-Library). It provides a broader agent-guided workflow. CoronaHDR is an alternative desktop stacking tool and its AEL filter preview is a quick approximation. For further visual processing of a linear master, try Francisco Bitto’s [Eclipse Image Processor](https://github.com/fbitto/Eclipse-Image-Processor).
 

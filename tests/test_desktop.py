@@ -1542,6 +1542,7 @@ def test_about_window_shows_credits_and_project_links(app):
     assert dialog.isVisible() and content.openExternalLinks()
     assert 'color:#9cdcfe' in markup.lower().replace(' ', '')
     assert version('coronahdr') in text and 'Francisco Bitto' in text
+    assert 'Contributor: OpenAI Codex' in text
     assert 'developed using Agentic Eclipse Library' in text
     assert 'Eclipse Image Processor' in text and 'Research and inspiration' in text
     assert 'Software dependencies' in text and 'numpy' in text and 'rawpy' in text
