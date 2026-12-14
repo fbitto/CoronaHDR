@@ -14,7 +14,7 @@ from coronahdr.io import write_image
 from coronahdr.rigid import apply_points, lower_matrix
 from coronahdr.recovery import analysis_image
 from coronahdr.streaming import accumulate_tiled, cleanup_scratch, coverage_summary, load_cached_run, mapped, release_pages, sample_band
-from coronahdr.performance import integration_rows, stage, peak_memory
+from coronahdr.performance import integration_rows, stage, peak_memory, workers_for, ordered_map
 
 
 def mean4(a):
@@ -108,27 +108,31 @@ def assess_candidates(source, report, indices):
     frames, _, _ = load_cached_run(source, report['recipe'])
     ref = report['reference']
     reference, mask = matching_image(frames[ref], ref)
-    results = {}
-    for number, i in enumerate(pending, 1):
+    def assess(pair):
+        number, i = pair
         print(f'Checking recovery {number}/{len(pending)} (frame {i})', flush=True)
         metric = candidates[str(i)]
-        record = results[str(i)] = dict(qualified=False)
+        record = dict(qualified=False)
         disagreement = metric.get('cycle_disagreement_px')
         if disagreement is None or not 0 <= disagreement <= report['recipe']['processing'].get('cycle_tolerance_px', .5):
             record['reason'] = 'No second registration path'
-            continue
+            return record
         pose = np.eye(3)
         pose[:2, 2] = metric['shift_dy_dx']
         try:
             params, fit = match_frame(frames, i, pose, ref, reference, mask, validate=True)
         except (ValueError, np.linalg.LinAlgError) as error:
             record['reason'] = str(error)
-            continue
+            return record
         record.update(fit, parameters=params.tolist())
         if passes_recovery(fit):
             record.update(qualified=True, matrix_yx=pose.tolist(), reason='Passed held-out aesthetic checks')
         else:
             record['reason'] = 'Excessive held-out disagreement'
+        return record
+
+    workers = workers_for('recovery', len(pending), 512 << 20)
+    results = dict(zip(map(str, pending), ordered_map(assess, enumerate(pending, 1), workers)))
     return results
 
 
@@ -168,7 +172,7 @@ def build_aesthetic_hdr(source, review_path, output, *, indices=None, feather=19
         reference, reference_mask = matching_image(frames[reference_index], reference_index)
         domain = [reference.shape[0]//4*32, reference.shape[1]//4*32]
         params, diagnostics = [], []
-        for n, i in enumerate(selected, 1):
+        def match(i):
             if i == reference_index:
                 p = np.array([[1., 0, 0, 0]]*3)
                 diagnostic = dict(reference=True)
@@ -178,6 +182,10 @@ def build_aesthetic_hdr(source, review_path, output, *, indices=None, feather=19
                                             validate=recovered)
                 if recovered and not passes_recovery(diagnostic):
                     raise ValueError(f'Frame {i} no longer passes post-matching checks')
+            return p, diagnostic
+
+        workers = workers_for('matching', len(selected), 512 << 20)
+        for n, (i, (p, diagnostic)) in enumerate(zip(selected, ordered_map(match, selected, workers)), 1):
             params.append(p)
             diagnostics.append(dict(input_index=i, parameters=p.tolist(), fit=diagnostic))
             print(f'Empirical match {n}/{len(selected)} (frame {i}) gain {p[0, 0]:.6f}', flush=True)
@@ -189,23 +197,42 @@ def build_aesthetic_hdr(source, review_path, output, *, indices=None, feather=19
     (output/'matching.json').write_text(json.dumps(dict(domain_yx=domain, records=diagnostics), indent=2)+'\n')
     chosen = []
     with stage('aesthetic feathering'):
-        for number, i in enumerate(selected, 1):
-            print(f'Feathering frame {number}/{len(selected)}', flush=True)
+        from . import feather_cache
+
+        def process(i):
             frame = frames[i]
-            eligible = frame.auxiliary['coverage'] & ~frame.auxiliary['lunar'] & ~frame.auxiliary['saturation']
-            weights = mapped(work/f'feather_{i:03d}.npy', eligible.shape, np.float32)
+            aux = frame.auxiliary
+            eligible = aux['coverage'] & ~aux['lunar'] & ~aux['saturation']
+            path = work/f'feather_{i:03d}.npy'
+            if not use_entry:
+                cache = feather_cache.cache_path(preparation, frame, eligible, feather, weight_sigma, lunar_margin)
+                weights = feather_cache.lookup(cache, eligible.shape)
+                if weights is not None:
+                    release_pages(frame)
+                    return replace(frame, auxiliary=dict(frame.auxiliary, soft_weight=weights)), 'hit'
+            weights = mapped(path, eligible.shape, np.float32)
             entry = mapped(work/f'entry_{i:03d}.npy', eligible.shape, np.float32) if use_entry else None
-            weights[:] = feather_reliability(frame.auxiliary['soft_weight'], eligible, feather, weight_sigma, entry=entry)
-            weights.flush()
-            weights._mmap.close()
-            weights = np.load(work/f'feather_{i:03d}.npy', mmap_mode='r')
+            try:
+                feather_reliability(aux['soft_weight'], eligible, feather, weight_sigma, entry=entry, out=weights)
+                weights.flush()
+            finally:
+                weights._mmap.close()
+                if entry is not None:
+                    entry._mmap.close()
             release_pages(frame)
-            chosen.append(replace(frame, auxiliary=dict(frame.auxiliary, soft_weight=weights)))
+            status = 'experimental'
+            updated = dict(frame.auxiliary, soft_weight=np.load(path, mmap_mode='r'))
             if use_entry:
-                entry.flush()
-                entry._mmap.close()
-                chosen[-1].auxiliary['entry'] = np.load(work/f'entry_{i:03d}.npy', mmap_mode='r')
-    del eligible
+                updated['entry'] = np.load(work/f'entry_{i:03d}.npy', mmap_mode='r')
+            else:
+                status = 'saved' if feather_cache.publish(path, cache) else 'uncached'
+            return replace(frame, auxiliary=updated), status
+
+        pixels = max(int(np.prod(frames[i].data.shape[:2])) for i in selected)
+        workers = 1 if use_entry else workers_for('feather', len(selected), pixels*64 + (64 << 20))
+        for number, (item, status) in enumerate(ordered_map(process, selected, workers), 1):
+            chosen.append(item)
+            print(f'Feathering frame {number}/{len(selected)} (cache {status})', flush=True)
     if review.get('alignment') == 'ael_visual':
         from .streaming import output_canvas
         origin, shape = output_canvas(chosen, [poses[i] for i in selected], 'union')
@@ -296,7 +323,7 @@ def build_aesthetic_hdr(source, review_path, output, *, indices=None, feather=19
             item.auxiliary['entry']._mmap.close()
     cleanup_scratch(work)
     for i in selected:
-        (work/f'feather_{i:03d}.npy').unlink()
+        (work/f'feather_{i:03d}.npy').unlink(missing_ok=True)
         if use_entry:
             (work/f'entry_{i:03d}.npy').unlink()
     return result

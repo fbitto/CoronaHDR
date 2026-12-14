@@ -12,7 +12,7 @@ def fit_green_gain(reference, moving, mask):
     return float(diagnostic['parameters'][1][0]), diagnostic
 
 
-def feather_reliability(reliability, eligible, width=64, weight_sigma=0, *, entry=None):
+def feather_reliability(reliability, eligible, width=64, weight_sigma=0, *, entry=None, out=None):
     """Taper source reliability toward geometry, lunar and saturation boundaries."""
     if not np.isfinite(width) or width <= 0 or reliability.shape != eligible.shape:
         raise ValueError('Feathering requires matching masks and a positive width')
@@ -29,7 +29,7 @@ def feather_reliability(reliability, eligible, width=64, weight_sigma=0, *, entr
     # Find nearest boundaries globally, then compute distances in bands to avoid
     # SciPy's full-frame float64 coordinate differences and squared distances.
     nearest = distance_transform_edt(np.pad(eligible, 1), return_distances=False, return_indices=True)
-    result = np.empty(eligible.shape, dtype=np.float64)
+    result = np.empty(eligible.shape, dtype=np.float64) if out is None else out
     x = np.arange(1, eligible.shape[1]+1, dtype=float)
     for start in range(0, len(eligible), 128):
         end = min(start+128, len(eligible))

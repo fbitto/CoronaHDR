@@ -7,7 +7,7 @@ from astropy.io import fits
 import tifffile
 from .model import Frame
 from .sensor import SensorFrame
-from .raw import RAW_EXTENSIONS, decode_raw
+from .raw import RAW_EXTENSIONS, decode_raw, take_light
 
 
 def read_frame(path, overrides=None):
@@ -15,6 +15,7 @@ def read_frame(path, overrides=None):
     metadata = {}
     conflicts_resolved = []
     overrides = overrides or {}
+    expected_hash = None
     raw_input = path.suffix.lower() in RAW_EXTENSIONS
     if path.suffix.lower() in ('.fits', '.fit', '.fts'):
         with fits.open(path) as hdus:
@@ -48,7 +49,11 @@ def read_frame(path, overrides=None):
                                             if tag.name not in ('StripOffsets', 'StripByteCounts', 'TileOffsets', 'TileByteCounts', 'ImageDescription')}
             metadata['source_description'] = tif.pages[0].description
     elif raw_input:
-        data, metadata = decode_raw(path)
+        cached = take_light(path)
+        if cached is None:
+            data, metadata = decode_raw(path)
+        else:
+            data, metadata, expected_hash = cached
     else:
         raise ValueError(f'{path}: accepts TIFF, FITS, and experimental Bayer RAW; XISF is pending')
     sidecar = path.with_suffix(path.suffix + '.json')
@@ -69,6 +74,8 @@ def read_frame(path, overrides=None):
     metadata['source_dtype'] = str(data.dtype)
     with path.open('rb') as source:
         metadata['source_sha256'] = hashlib.file_digest(source, 'sha256').hexdigest()
+    if expected_hash is not None and metadata['source_sha256'] != expected_hash:
+        raise ValueError(f'{path}: RAW changed after lunar fitting')
     if raw_input and metadata.get('state') != 'linear_cfa':
         raise ValueError('Experimental RAW ingestion requires an explicit state=linear_cfa declaration')
     detector = raw_input or metadata.get('state') == 'linear_cfa' or 'role' in metadata

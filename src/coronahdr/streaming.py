@@ -271,7 +271,9 @@ def _band_sampler(source_shape, delta, start, end, width, order=1):
             if not block.any():
                 return np.zeros(shape)
         else:
-            block = np.nan_to_num(np.asarray(block, dtype=np.float64))
+            block = np.asarray(block, dtype=np.float64)
+            if not np.isfinite(block).all():
+                block = np.nan_to_num(block)
         if array.ndim == 2:
             return map_coordinates(block, coordinates, output=np.float64, order=order, prefilter=False)
         result = np.empty(shape)
@@ -298,21 +300,28 @@ def export_map(path, array, metadata, dtype='float32'):
 def coverage_summary(folder):
     """Unresolved clipping is a subset of gaps. Lunar means any input lunar mask."""
     from astropy.io import fits
-    missing = fits.getdata(folder/'support.fits') == 0
-    clipped = fits.getdata(folder/'unresolved_saturation.fits') > 0
-    if clipped.shape != missing.shape or np.any(clipped & ~missing):
+    support = fits.getdata(folder/'support.fits', memmap=True)
+    saturation = fits.getdata(folder/'unresolved_saturation.fits', memmap=True)
+    moon = fits.getdata(folder/'lunar.fits', memmap=True) if (folder/'lunar.fits').is_file() else None
+    if saturation.shape != support.shape:
         raise ValueError('Saturation and support masks disagree')
-    lunar = 0
-    overlap = None
-    if (folder/'lunar.fits').is_file():
-        moon = fits.getdata(folder/'lunar.fits') > 0
-        if moon.shape != missing.shape:
-            raise ValueError('Lunar and support mask dimensions disagree')
-        lunar = int(np.count_nonzero(missing & moon))
-        overlap = int(np.count_nonzero(clipped & moon))
-    gaps = int(missing.sum())
-    saturated = int(clipped.sum())
-    return dict(total_pixels=missing.size, valid_fraction=1-gaps/missing.size,
+    if moon is not None and moon.shape != support.shape:
+        raise ValueError('Lunar and support mask dimensions disagree')
+    gaps = saturated = lunar = 0
+    overlap = None if moon is None else 0
+    for start in range(0, len(support), 128):
+        band = slice(start, start+128)
+        missing = support[band] == 0
+        clipped = saturation[band] > 0
+        if np.any(clipped & ~missing):
+            raise ValueError('Saturation and support masks disagree')
+        gaps += int(missing.sum())
+        saturated += int(clipped.sum())
+        if moon is not None:
+            occulted = moon[band] > 0
+            lunar += int(np.count_nonzero(missing & occulted))
+            overlap += int(np.count_nonzero(clipped & occulted))
+    return dict(total_pixels=support.size, valid_fraction=1-gaps/support.size,
                 unsupported_lunar=lunar, unsupported_outside_lunar=gaps-lunar,
                 unresolved_saturation=saturated, unresolved_saturation_lunar=overlap,
                 unresolved_saturation_outside_lunar=None if overlap is None else saturated-overlap)
@@ -357,25 +366,52 @@ def _aligned_inputs(frames, shifts, origin, start, end, width, share_entry, limb
             yield frame, masks, w, _band_sampler(frame.data.shape[:2], delta, start, end, width)
 
 
+def _write_map_band(path, key, array, shape, start, wide=False):
+    """Append contiguous FITS rows, keeping file handle count independent of frame count."""
+    dtype = np.dtype('>f4' if key == 'weight' else '>i4' if wide else 'u1')
+    with path.open('ab' if start else 'xb') as stream:
+        if not start:
+            from astropy.io import fits
+            header = fits.Header()
+            header['CHDRMETA'] = json.dumps(dict(meaning=key, unit='1'))
+            header['BUNIT'] = '1'
+            header = fits.PrimaryHDU(np.empty((1, 1), dtype=dtype), header).header
+            header['NAXIS1'], header['NAXIS2'] = shape[1], shape[0]
+            stream.write(header.tostring().encode('ascii'))
+        stream.write(np.ascontiguousarray(array, dtype=dtype))
+        if start + len(array) == shape[0]:
+            stream.write(bytes(-(shape[0]*shape[1]*dtype.itemsize) % 2880))
+
+
 def accumulate_tiled(frames, shifts, origin, shape, output, work, rows, radiance_correction=None, *, share_entry=False, limb_disk=None):
     channels = frames[0].data.shape[2:] if frames[0].data.ndim == 3 else ()
     master = mapped(work/'master.npy', (*shape, *channels), np.float32)
     names = ('coverage', 'lunar', 'saturation', 'low_signal', 'defective', 'contributions', 'support', 'unresolved_saturation', 'weight')
-    maps = {key: mapped(work/f'aggregate_{key}.npy', shape, np.float64 if key == 'weight' else np.uint32) for key in names}
+    from .performance import workers_for, ordered_map
+    pixels = (rows+31)*shape[1]
+    workers = 1 if share_entry or limb_disk is not None else workers_for(
+        'integration', len(frames), pixels*256, cap=8, shared=pixels*160)
+    # A caller may reuse the same underlying mapping for more than one frame.
+    mappings = [id(a._mmap) for frame in frames for a in (frame.data, *frame.auxiliary.values())
+                if isinstance(a, np.memmap) and a._mmap is not None]
+    shared_mappings = len(set(mappings)) != len(mappings)
+    counter = np.uint8 if len(frames) <= 255 else np.uint32
+    directories = [output/f'frame_{index:03d}' for index in range(len(frames))]
+    for directory in directories:
+        directory.mkdir()
     if share_entry:
         tiles = ((y, min(y+rows, shape[0])) for y in range(0, shape[0], rows))
     else:
         tiles = bands(shape[0], rows)
     for start, end in tiles:
         numerator = np.zeros((end-start, shape[1], *channels))
-        counts = {key: np.zeros((end-start, shape[1]), np.uint32) for key in names if key != 'weight'}
+        counts = {key: np.zeros((end-start, shape[1]), counter) for key in names if key != 'weight'}
         weight = np.zeros((end-start, shape[1]))
-        eligible = np.zeros_like(weight, np.uint32)
+        eligible = np.zeros_like(weight, counter)
         unsaturated = np.zeros_like(eligible)
-        inputs = _aligned_inputs(frames, shifts, origin, start, end, shape[1], share_entry, limb_disk)
-        for index, (frame, masks, w, sample) in enumerate(inputs):
-            for key, mask in masks.items():
-                counts[key] += mask
+
+        def prepare(index, aligned):
+            frame, masks, w, sample = aligned
             values = sample(frame.data)
             values /= frame.scale
             del sample
@@ -383,23 +419,31 @@ def accumulate_tiled(frames, shifts, origin, shape, output, work, rows, radiance
                 values = radiance_correction(index, values, start, end)
                 if values.shape != (end-start, shape[1], *channels) or not np.isfinite(values).all():
                     raise ValueError('Radiance correction returned invalid samples or shape')
-            values = np.nan_to_num(values)
+            return frame, masks, w, np.nan_to_num(values, copy=radiance_correction is not None)
+
+        def independent(index):
+            aligned = _aligned_inputs([frames[index]], [shifts[index]], origin, start, end, shape[1], False, None)
+            return prepare(index, next(aligned))
+
+        if workers == 1:
+            inputs = _aligned_inputs(frames, shifts, origin, start, end, shape[1], share_entry, limb_disk)
+            samples = (prepare(i, item) for i, item in enumerate(inputs))
+        else:
+            samples = ordered_map(independent, range(len(frames)), workers)
+        # Keep floating point reductions in input order, regardless of completion order.
+        for index, (frame, masks, w, values) in enumerate(samples):
+            for key, mask in masks.items():
+                counts[key] += mask
             numerator += values*w[..., None] if channels else values*w
             weight += w
             counts['contributions'] += w > 0
             observed = masks['coverage'] & ~masks['lunar'] & ~masks['defective']
             eligible += observed
             unsaturated += observed & ~masks['saturation']
-            directory = work/f'aligned_{index:03d}'
-            directory.mkdir(exist_ok=True)
             for key, array in {**masks, 'weight': w}.items():
-                path = directory/f'{key}.npy'
-                target = (np.lib.format.open_memmap(path, mode='r+') if path.exists()
-                          else mapped(path, shape, np.float32 if key == 'weight' else np.uint8))
-                target[start:end] = array
-                # Scratch maps are read in this process only. Avoid synchronous disk writes per band.
-                target._mmap.close()
-            release_pages(frame)
+                _write_map_band(directories[index]/f'{key}.fits', key, array, shape, start)
+            if not shared_mappings:
+                release_pages(frame)
         result = np.full(numerator.shape, np.nan)
         np.divide(numerator, weight[..., None] if channels else weight, out=result,
                   where=(weight > 0)[..., None] if channels else weight > 0)
@@ -408,34 +452,22 @@ def accumulate_tiled(frames, shifts, origin, shape, output, work, rows, radiance
             raise ValueError(f'Non-finite supported HDR samples in rows {start}:{end}')
         counts['support'] = weight > 0
         counts['unresolved_saturation'] = (eligible > 0) & (unsaturated == 0)
-        for key in maps:
-            maps[key][start:end] = weight if key == 'weight' else counts[key]
+        for key in names:
+            array = weight if key == 'weight' else counts[key]
+            _write_map_band(output/f'{key}.fits', key, array, shape, start, len(frames) > 255)
         method = 'Aesthetic' if radiance_correction else 'Weighted'
         print(f'{method} HDR rows {start}:{end} of {shape[0]}', flush=True)
-    for key, data in maps.items():
-        dtype = 'float32' if key == 'weight' else 'uint8' if len(frames) <= 255 else 'int32'
-        export_map(output/f'{key}.fits', data, dict(meaning=key, unit='1'), dtype)
-        data.flush();data._mmap.close()
-        (work/f'aggregate_{key}.npy').unlink()
-    for index in range(len(frames)):
-        directory = output/f'frame_{index:03d}'
-        directory.mkdir()
-        for key in ('coverage', 'lunar', 'saturation', 'low_signal', 'defective', 'weight'):
-            data = np.load(work/f'aligned_{index:03d}'/f'{key}.npy', mmap_mode='r')
-            export_map(directory/f'{key}.fits', data, dict(meaning=key, unit='1'),
-                       'float32' if key == 'weight' else 'uint8')
-            data._mmap.close()
-            (work/f'aligned_{index:03d}'/f'{key}.npy').unlink()
     return master
 
 
 def release_pages(frame):
     """Reopen clean memmaps so the process does not retain every visited image page."""
     def reopen(array):
-        if not isinstance(array, np.memmap):
+        if not isinstance(array, np.memmap) or array._mmap is None:
             return array
         path = array.filename
-        array.flush()
+        if array.mode != 'r':
+            array.flush()
         array._mmap.close()
         return np.load(path, mmap_mode='r')
     frame.data = reopen(frame.data)
@@ -568,9 +600,16 @@ def run_disk_manifest(recipe, base, output, *, prepare_only=False):
             or len(set(requested)) != len(requested) or reference not in requested):
         raise ValueError('include_indices must be unique valid input indices and contain the reference')
     auxiliaries = [None]*len(frames)
-    for index in requested:
-        auxiliaries[index] = registration_auxiliary(frames[index], factor, options.get('registration_roi_xywh'))
+    from .performance import workers_for, ordered_map
+
+    def register_input(index):
+        result = registration_auxiliary(frames[index], factor, options.get('registration_roi_xywh'))
         release_pages(frames[index])
+        return result
+
+    workers = workers_for('registration inputs', len(requested), 512 << 20)
+    for index, auxiliary in zip(requested, ordered_map(register_input, requested, workers)):
+        auxiliaries[index] = auxiliary
     rigid_mode=bool(options.get('rigid_review'))
     if rigid_mode:
         from .rigid import reviewed_rigid

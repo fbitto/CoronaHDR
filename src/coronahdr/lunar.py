@@ -32,11 +32,13 @@ def apply_margin(frames, margin, work):
     if margin is None:
         return frames, {}
     result, paths = [], {}
-    for i, frame in enumerate(frames):
+    from .performance import ordered_map, workers_for
+
+    def process(pair):
+        i, frame = pair
         disk = fitted_disk(frame.metadata)
         if disk is None:
-            result.append(frame)
-            continue
+            return frame, None
         cx, cy, radius = disk
         if not np.isfinite([cx, cy, radius]).all() or radius+margin <= 0:
             raise ValueError('Invalid lunar geometry for selected margin')
@@ -53,6 +55,14 @@ def apply_margin(frames, margin, work):
                 tile = maximum_filter(tile, size=3, mode='constant', cval=0)
             mask[start:end] = tile[start-lo:end-lo]
         mask.flush()
-        result.append(replace(frame, auxiliary=dict(frame.auxiliary, lunar=mask)))
-        paths[str(i)] = str(path.resolve())
+        mask._mmap.close()
+        lunar = np.load(path, mmap_mode='r')
+        return replace(frame, auxiliary=dict(frame.auxiliary, lunar=lunar)), path
+
+    pixels = max((int(np.prod(f.data.shape[:2])) for f in frames), default=0)
+    workers = workers_for('lunar masks', len(frames), pixels*3 + (32 << 20))
+    for i, (frame, path) in enumerate(ordered_map(process, enumerate(frames), workers)):
+        result.append(frame)
+        if path:
+            paths[str(i)] = str(path.resolve())
     return result, paths

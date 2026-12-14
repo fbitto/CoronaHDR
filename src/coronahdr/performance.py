@@ -78,3 +78,22 @@ def stage(name):
         print(f'PERFORMANCE {name}: wall={time.perf_counter()-start:.3f}s, '
               f'cpu={time.process_time()-cpu:.3f}s, process_peak_rss={rss} bytes, '
               f'input_blocks={usage.ru_inblock-before.ru_inblock}, output_blocks={usage.ru_oublock-before.ru_oublock}', flush=True)
+
+
+def workers_for(name, count, task_bytes, cap=4, shared=0):
+    """Leave a core and at least 40% of currently available RAM for other work."""
+    available = available_memory()
+    budget = (available or 0)*3//5 - shared
+    workers = max(1, min(count, cap, (os.cpu_count() or 1)-1, budget//max(1, task_bytes)))
+    print(f'PERFORMANCE {name}: workers={workers}, available_bytes={available}', flush=True)
+    return workers
+
+
+def ordered_map(function, items, workers):
+    """Limit queued results even when the first frame is slow."""
+    from concurrent.futures import ThreadPoolExecutor
+    if workers == 1:
+        yield from map(function, items)
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            yield from pool.map(function, items, buffersize=max(1, workers-1))

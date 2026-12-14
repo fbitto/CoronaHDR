@@ -17,15 +17,23 @@ def analysis_image(frame, factor=8):
         start = row*factor
         size = max(32, count*factor)
         lo = min(start, height-size)
-        tile = slice_input(frame, lo, lo+size)
         section = slice(start-lo, start-lo+count*factor)
-        data = tile.data[section, :ow*factor]
+        keys = ('coverage', 'saturation', 'defective')
+        if all(key in getattr(frame, 'auxiliary', {}) for key in keys):
+            # Prepared masks already override detector thresholds in Frame.masks.
+            region = np.s_[lo:lo+size, :ow*factor]
+            data = np.asarray(frame.data[region], dtype=np.float64)[section]
+            masks = {key: np.asarray(frame.auxiliary[key][region], dtype=bool) for key in keys}
+        else:
+            tile = slice_input(frame, lo, lo+size)
+            data = tile.data[section, :ow*factor]
+            masks = tile.masks()
         if data.ndim != 3 or data.shape[-1] != 3:
             raise ValueError('Sky recovery currently requires explicit linear RGB')
-        masks = tile.masks()
         good = masks['coverage'] & ~masks['saturation'] & ~masks['defective']
+        good = good[section, :ow*factor] & np.isfinite(data).all(axis=-1)
         image[row:row+count] = np.nan_to_num(data).reshape(count, factor, ow, factor, 3).mean(axis=(1, 3))/frame.scale
-        usable[row:row+count] = good[section, :ow*factor].reshape(count, factor, ow, factor).all(axis=(1, 3))
+        usable[row:row+count] = good.reshape(count, factor, ow, factor).all(axis=(1, 3))
     return image, usable
 
 

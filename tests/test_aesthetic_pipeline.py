@@ -72,7 +72,16 @@ def test_reusable_export_rebuilds_auxiliaries_and_retains_injected_structure(tmp
                                         work_directory=temporary, share_entry=share)
     assert result['recipe']['aesthetic']['share_entry'] is share
     assert not list(temporary.glob('entry_*.npy'))
+    if crop is False and not share:
+        def unexpected(*args, **kwargs):
+            pytest.fail('A matching rerun should reuse the feather maps')
+        monkeypatch.setattr(engine, 'feather_reliability', unexpected)
+        repeat = tmp_path/'repeat'
+        engine.build_aesthetic_hdr(source, review, repeat, feather=8, weight_sigma=0)
+        for path in output.rglob('*.fits'):
+            assert path.read_bytes() == (repeat/path.relative_to(output)).read_bytes()
     if share:
+        assert not (preparation/'feather-cache-v1').exists()
         from astropy.io import fits
         from coronahdr.quality import audit_stack
         np.testing.assert_array_equal(fits.getdata(output/'weight.fits'), fits.getdata(output/'support.fits'))

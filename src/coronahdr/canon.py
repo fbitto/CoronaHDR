@@ -8,7 +8,7 @@ from scipy.optimize import least_squares
 
 from .aesthetic_pipeline import mean4
 from .folder_import import discover
-from .raw import FOLDER_RAW_EXTENSIONS, RAW_EXTENSIONS, camera_exif, decode_raw
+from .raw import FOLDER_RAW_EXTENSIONS, RAW_EXTENSIONS, camera_exif, decode_raw, remember_light, reuse_lights
 
 
 def lunar_disk(data):
@@ -122,7 +122,8 @@ def canon_recipe(folders, work, camera_family='Canon'):
             if local_id:
                 overrides['sensor_id'] = local_id
             if role == 'light':
-                data, _ = decode_raw(path)
+                data, decoded = decode_raw(path)
+                remember_light(path, data, decoded)
                 disk, residual = lunar_disk(data)
                 shape = data.shape
                 del data
@@ -150,6 +151,7 @@ def canon_recipe(folders, work, camera_family='Canon'):
     return recipe
 
 
+@reuse_lights()
 def prepare_canon(folders, work, output, camera_family='Canon', *, resume_from=None):
     """Use the existing detector, registration, calibration and export engine."""
     from .pipeline import run_manifest

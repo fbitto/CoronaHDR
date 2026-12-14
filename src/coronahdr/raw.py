@@ -1,4 +1,7 @@
 """Experimental Bayer decoding only: no LibRaw postprocess or rendered RGB."""
+from contextlib import contextmanager
+from contextvars import ContextVar
+import hashlib
 from pathlib import Path
 from io import BytesIO
 import struct
@@ -134,3 +137,32 @@ def decode_raw(path):
             return data, metadata
     except rawpy.LibRawError as error:
         raise ValueError(f'{Path(path)}: LibRaw decoding failed: {error}') from error
+
+# Only folder preparation has a second consumer for the lunar-fit mosaics.
+_light_cache = ContextVar('light_cache', default=None)
+
+
+@contextmanager
+def reuse_lights():
+    from .performance import available_memory
+    token = _light_cache.set([int(available_memory() or 0)//8, {}])
+    try:
+        yield
+    finally:
+        _light_cache.reset(token)
+
+
+def remember_light(path, data, metadata):
+    cache = _light_cache.get()
+    if cache is None or data.nbytes > cache[0]:
+        return
+    with Path(path).open('rb') as stream:
+        digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+    cache[1][Path(path).resolve()] = data, metadata, digest
+    cache[0] -= data.nbytes
+
+
+def take_light(path):
+    cache = _light_cache.get()
+    if cache is not None:
+        return cache[1].pop(Path(path).resolve(), None)
