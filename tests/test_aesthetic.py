@@ -43,6 +43,26 @@ def test_recovery_uses_independent_blocks_and_checks_local_residuals():
         recovery_errors(reference, corrected, ~held)
 
 
+def test_recovery_checks_all_sides_of_an_off_center_corona():
+    from coronahdr.aesthetic_pipeline import recovery_errors, passes_recovery
+    y, x = np.indices((144, 216))
+    radius = np.hypot(y-52, x-60)
+    ring = (radius > 17) & (radius < 44)
+    reference = np.full((*ring.shape, 3), 100.)
+    with pytest.raises(ValueError, match='regional support'):
+        recovery_errors(reference, reference, ring)
+    center = (52, 60)
+    assert passes_recovery(recovery_errors(reference, reference, ring, center_yx=center))
+    quadrant = (x >= 60) & (y < 52)
+    corrected = reference.copy()
+    corrected[quadrant, 1] = 125
+    fit = recovery_errors(reference, corrected, ring, center_yx=center)
+    assert fit['matched_error'] == 0 and fit['matched_regional_error'] == pytest.approx(.25)
+    assert not passes_recovery(fit)
+    with pytest.raises(ValueError, match='regional support'):
+        recovery_errors(reference, reference, ring & ~quadrant, center_yx=center)
+
+
 def test_independent_assessment_rejects_bad_geometry_and_local_clouds(monkeypatch):
     import coronahdr.aesthetic_pipeline as pipeline
     report = dict(reference=0, recipe=dict(processing={}), registration=dict(
@@ -148,3 +168,34 @@ def test_empirical_tiled_blend_keeps_injected_filaments_and_missing_pixels(tmp_p
     np.testing.assert_allclose(result[4:], truth[4:], atol=1e-5)
     assert np.isnan(result[:4]).all()
     assert not fits.getdata(output/'support.fits')[:4].any()
+
+
+def test_completed_graph_checks_later_triangles_in_native_pixels(monkeypatch):
+    import coronahdr.aesthetic_pipeline as pipeline
+    metric = dict(path=[1, 0], shift_dy_dx=[4, 8], cycle_disagreement_px=None)
+    edges = [dict(parent=p, child=c, accepted=True, shift_dy_dx=shift)
+             for p,c,shift in [(0,1,[1,2]), (0,2,[3,5]), (1,2,[2,3.125]),
+                               (0,3,[4,6]), (1,3,[3,4])]]
+    graph = dict(geometrically_registered_indices=[0,1,2,3], edges=edges, auxiliary_bin=4,
+                 photometric_candidates={'1':metric})
+    report = dict(reference=0, recipe=dict(processing={}), registration=graph)
+    monkeypatch.setattr(pipeline, 'load_cached_run', lambda *args: ([None]*4, [], {}))
+    monkeypatch.setattr(pipeline, 'matching_image', lambda *args: (None, None))
+    monkeypatch.setattr(pipeline, 'match_frame', lambda *args, **kwargs:
+                        (np.ones((3,4)),dict(matched_error=.05, matched_regional_error=.10)))
+    def assess():
+        return pipeline.assess_candidates(None, report, [1])['1']
+    record = assess()
+    assert record['qualified'] and record['cycle_disagreement_px'] == .5
+    assert len(record['completed_cycles']) == 2
+    assert np.array_equal(np.array(record['matrix_yx'])[:2,2], [4,8])
+    assert metric['cycle_disagreement_px'] is None
+    report['recipe']['processing']['cycle_tolerance_px'] = .49
+    assert not assess()['qualified']
+    edges[2]['accepted'] = False
+    assert assess()['qualified']
+    metric['cycle_disagreement_px'] = .6
+    assert not assess()['qualified']
+    metric['cycle_disagreement_px'] = None
+    graph['geometrically_registered_indices'].remove(3)
+    assert not assess()['qualified']

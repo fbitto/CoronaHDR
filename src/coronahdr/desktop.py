@@ -30,7 +30,7 @@ def review_alignment_frames(parent, rows, *, conservative=False):
     dialog.resize(1000, 550)
     layout = QVBoxLayout(dialog)
     note = QLabel('Review preparation results and choose qualified frames. The reference is required. '
-        'Recoverable frames passed aesthetic matching and are unchecked by default. Rejected frames cannot be selected.' if conservative else
+        'Recoverable frames passed aesthetic matching. Rotation refinement selects them by default. Rejected frames cannot be selected.' if conservative else
         'Review alignment results. Candidate frames are excluded unless checked. '
         'Including them relaxes the displayed alignment checks for those frames only. '
         'Misalignment can blur or double coronal detail and affect hot-pixel detection. '
@@ -47,8 +47,8 @@ def review_alignment_frames(parent, rows, *, conservative=False):
                         2: 'Preparation outcome. Review the reason before changing the selection.',
                         3: 'Nearest nominal shutter speed for the recorded exposure time.',
                         4: 'Held-out coronal correlation; the visual check requires at least 0.650.',
-                        5: 'Estimated rotation in degrees; the visual check requires an absolute value no greater than 0.500°.',
-                        6: 'Maximum disagreement with the spatially split rigid fit in native pixels; the limit is 1 pixel. An unavailable result means the check did not produce a valid fit.',
+                        5: 'Estimated rotation in degrees; the visual check uses a default absolute limit of 1.500°.',
+                        6: 'Maximum disagreement with the spatially split rigid fit in native pixels; the limit is one verification pixel, capped at 4 native pixels. An unavailable result means the check did not produce a valid fit.',
                         7: 'Alignment outcome or reason for flagging or rejecting this frame.'}.items():
         table.horizontalHeaderItem(column).setToolTip(tip)
     if conservative:
@@ -61,7 +61,7 @@ def review_alignment_frames(parent, rows, *, conservative=False):
         selectable = row['status'] in ('accepted', 'recoverable') if conservative else row['status'] == 'candidate'
         item.setFlags((Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable)
                       if selectable and not row.get('reference') else Qt.ItemFlag.NoItemFlags)
-        item.setCheckState(Qt.CheckState.Checked if conservative and row['status'] == 'accepted' else Qt.CheckState.Unchecked)
+        item.setCheckState(Qt.CheckState.Checked if conservative and (row['status'] == 'accepted' or row.get('include_recovered')) else Qt.CheckState.Unchecked)
         item.setToolTip('The reference defines alignment and must remain included.' if row.get('reference') else
                         table.horizontalHeaderItem(0).toolTip() if selectable else row['reason'])
         table.setItem(row_number, 0, item)
@@ -317,13 +317,13 @@ class CoronaWindow(QMainWindow):
         self.import_button.setProperty('primary', True)
         self.import_button.clicked.connect(self.import_data)
         self.open_image_button = QPushButton('Open HDR…')
-        self.open_image_button.setToolTip('Open a completed FITS or TIFF image for inspection without a settings file.')
+        self.open_image_button.setToolTip('Inspect a FITS or TIFF without starting a stack. Open the _aesthetic_highlights file to review prominence recovery. Keep the settings JSON beside it for filter geometry.')
         self.open_image_button.clicked.connect(self.open_hdr_image)
-        self.resume_button = QPushButton('Resume / revise…')
-        self.resume_button.setToolTip('Choose the temporary folder from an earlier run to resume it or revise a completed stack. Keep the original inputs and saved preparation files available.')
+        self.resume_button = QPushButton('Resume or revise a stack…')
+        self.resume_button.setToolTip('Continue an interrupted job or reuse a completed job from temporary storage. To change processing settings, choose New stack → Load settings.')
         self.resume_button.clicked.connect(self.resume_work)
         self.cleanup_button = QPushButton('Clean up temporary data…')
-        self.cleanup_button.setToolTip('Review previous jobs and remove selected temporary data while protecting final images and logs.')
+        self.cleanup_button.setToolTip('Review saved jobs before deleting temporary files. Removing them can prevent resuming a stack or inspecting its alignment and exposure weights. Published images and logs are kept.')
         self.cleanup_button.clicked.connect(lambda: CleanupDialog(self, self.temporary.text()).exec())
         self.about_button = QPushButton('About CoronaHDR')
         self.about_button.setToolTip('Learn about CoronaHDR, its author, acknowledgements and related software.')
@@ -337,22 +337,34 @@ class CoronaWindow(QMainWindow):
         self.more_button = QPushButton('More')
         self.more_button.setMinimumHeight(38)
         self.more_button.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self.more_button.setToolTip('Resume or revise a stack, inspect lunar coverage and exposure seams, manage temporary files or open About.')
+        self.more_button.setToolTip('Resume a stack, replay alignment, inspect coverage and exposure seams, manage temporary files or view app information.')
         menu = QMenu(self.more_button)
         menu.setToolTipsVisible(True)
         menu_items = []
-        for button in (self.resume_button, self.cleanup_button, self.about_button):
+        def add_button_action(button):
             action = menu.addAction(button.text())
             action.setToolTip(button.toolTip())
             action.triggered.connect(button.click)
             menu_items.append((action, button))
-        self.mask_action = menu.addAction('Inspect lunar coverage')
-        self.mask_action.setToolTip('Inspect the last completed HDR for missing observations inside and outside the lunar region. Requires the retained lunar mask.')
+
+        add_button_action(self.resume_button)
+        menu.addSeparator()
+        self.replay_action = menu.addAction('Replay saved frame alignment…')
+        self.replay_action.setToolTip('Choose a saved job’s alignment folder to review frame shifts and correlation peaks. This does not rerun registration.')
+        self.replay_action.triggered.connect(self.open_alignment)
+        self.mask_action = menu.addAction('Show lunar coverage of last stack')
+        self.mask_action.setToolTip('See where the Moon blocked some frames and where pixels are missing. Uses the last completed stack’s saved masks, even if you opened another HDR.')
         self.mask_action.setEnabled(False)
         self.mask_action.triggered.connect(self.inspect_lunar)
         self.seam_action = menu.addAction('Inspect exposure seams…')
-        self.seam_action.setToolTip('Choose an aesthetic result folder with retained frame weights. Compare changes in frame contributions with brightness changes in the green channel.')
+        self.seam_action.setToolTip('Choose the saved aesthetic result folder to check whether brightness jumps coincide with a change in contributing exposures. Requires per-frame weights.')
         self.seam_action.triggered.connect(self.inspect_seams)
+        menu.addSeparator()
+        add_button_action(self.cleanup_button)
+        menu.addSeparator()
+        add_button_action(self.about_button)
+        menu.aboutToShow.connect(lambda: self.replay_action.setEnabled(
+            not self.process or self.process.state() == QProcess.ProcessState.NotRunning))
         menu.aboutToShow.connect(lambda: [action.setEnabled(button.isEnabled()) for action, button in menu_items])
         self.more_button.setMenu(menu)
         actions_bar.addWidget(self.more_button, 1)
@@ -457,6 +469,16 @@ class CoronaWindow(QMainWindow):
         self.preview = self.hdr_preview.labels['corona']
         self.preview_title = self.hdr_preview.titles['corona']
         left.insertWidget(1, self.hdr_preview.adjustment_panel, 1)
+        from .desktop_alignment import AlignmentView
+        self.alignment_view = AlignmentView()
+        self.alignment_view.hide()
+        self.alignment_toggle = QPushButton('Show alignment replay')
+        self.alignment_toggle.setToolTip('Switch the main viewport between the HDR and the last job’s FFT alignment pairs.')
+        self.alignment_toggle.setCheckable(True)
+        self.alignment_toggle.toggled.connect(self.switch_alignment)
+        self.alignment_toggle.hide()
+        right.addWidget(self.alignment_toggle)
+        right.addWidget(self.alignment_view, 2)
         right.addWidget(self.hdr_preview, 2)
         source_preview = QPushButton('Preview source master')
         source_preview.clicked.connect(lambda: self.show_preview(Path(self.source.text())/'master.tiff'))
@@ -483,7 +505,7 @@ class CoronaWindow(QMainWindow):
                 (self.start_button, 'Build the HDR master from the selected frames using the chosen method.'),
                 (self.cancel_button, 'Stop the worker safely. Incomplete files remain in temporary storage; originals are unchanged.'),
                 (self.open_button, 'Open the completed result folder in the system file browser.'),
-                (self.diagnostics_button, 'Open reports, masks and intermediate products retained in the temporary job folder.'),
+                (self.diagnostics_button, 'Open the retained result folder for reports, masks and frame weights. Choose this folder in Inspect exposure seams.'),
                 (self.reference, 'The reference frame defines the registration coordinates and cannot be deselected.'),
                 (self.selection, 'Number of checked frames compared with the total input count; later radiometric rejection may reduce it.'),
                 (self.progress, 'Progress for the current activity only. An animated bar means no count is available.'),
@@ -622,7 +644,30 @@ class CoronaWindow(QMainWindow):
         self.start_button.setToolTip('Build the HDR master from the selected frames using the chosen method.' if self.start_button.isEnabled() else
             'Select reviewed frames including the reference, and wait for any active job to finish before building the HDR master.')
 
+    def open_alignment(self):
+        folder = choose_directory(self, 'Choose the alignment folder of a retained job', self.temporary.text())
+        if not folder:
+            return
+        files = sorted(Path(folder).glob('pair-*.json'))
+        if not files:
+            self.status.setText('No alignment pairs in this folder. Choose the alignment folder of a retained job.')
+            return
+        self.alignment_view.clear()
+        self.alignment_view.follow.setChecked(False)
+        for file in files:
+            self.alignment_view.add_pair(file)
+        self.alignment_toggle.setVisible(bool(self.alignment_view.frames.count()))
+        self.alignment_toggle.setChecked(bool(self.alignment_view.frames.count()))
+
+    def switch_alignment(self, visible):
+        self.hdr_preview.setVisible(not visible)
+        self.alignment_view.setVisible(visible)
+        self.alignment_toggle.setText('Show HDR preview' if visible else 'Show alignment replay')
+        if visible and not self.alignment_view.timer.isActive():
+            self.alignment_view.toggle()
+
     def show_preview(self, path):
+        self.alignment_toggle.setChecked(False)
         self.hdr_preview.set_path('corona', path)
 
     def open_hdr_image(self):
@@ -671,7 +716,7 @@ class CoronaWindow(QMainWindow):
             return next((directory/f'{base}_{kind}.{ext}' for ext in extensions
                          if (directory/f'{base}_{kind}.{ext}').is_file()), None)
         corona = image_for(display_mode)
-        self.hdr_preview.set_path('corona', corona)
+        self.show_preview(corona)
         if not corona:
             self.hdr_preview.labels['corona'].setText('Saved corona image not found beside settings.')
         self.saved_log_generation += 1
@@ -795,6 +840,9 @@ class CoronaWindow(QMainWindow):
         dialog.exec()
 
     def launch_job(self):
+        self.alignment_toggle.setChecked(False)
+        self.alignment_toggle.hide()
+        self.alignment_view.clear()
         self.status.setToolTip('Current processing stage or most recent error. Open the log for details.')
         self.started_at = time.monotonic()
         self.mask_action.setEnabled(False)
@@ -835,6 +883,7 @@ class CoronaWindow(QMainWindow):
         environment.insert('PYTHONUTF8', '1')
         environment.insert('PYTHONIOENCODING', 'utf-8')
         environment.insert('CORONAHDR_INTERACTIVE', '1')
+        environment.insert('CORONAHDR_ALIGNMENT_DIR', str(self.job_path.parent/'alignment'))
         self.process.setProcessEnvironment(environment)
         self.process.readyReadStandardOutput.connect(self.read_process)
         self.process.finished.connect(self.finished)
@@ -910,6 +959,14 @@ class CoronaWindow(QMainWindow):
             lines.append(self.buffer)
             self.buffer = ''
         for line in lines:
+            if line.startswith('CORONAHDR_ALIGNMENT '):
+                name = line.removeprefix('CORONAHDR_ALIGNMENT ').strip()
+                if Path(name).name == name:
+                    self.alignment_view.add_pair(self.job_path.parent/'alignment'/name)
+                    if self.alignment_view.frames.count() == 1:
+                        self.alignment_toggle.show()
+                        self.alignment_toggle.setChecked(True)
+                continue
             if line.startswith('CORONAHDR_STAGE '):
                 self.set_stage(line.removeprefix('CORONAHDR_STAGE ').strip())
                 continue
@@ -917,7 +974,7 @@ class CoronaWindow(QMainWindow):
                 event = json.loads(line.removeprefix('CORONAHDR_PREVIEW_READY '))
                 if event['role'] == 'corona':
                     self.hdr_preview.filter_temporary = self.job_path.parent.parent.parent if self.job_path else None
-                    self.hdr_preview.set_path(event['role'], event.get('path'))
+                    self.show_preview(event.get('path'))
                     if not event.get('path') and event.get('reason'):
                         self.hdr_preview.labels[event['role']].setText(event['reason'])
                 continue
@@ -1117,6 +1174,11 @@ class CoronaWindow(QMainWindow):
                        f'Completed. {formats} is ready, but the job log could not be saved in the output folder.')
             if job.get('publication') == 'standalone_final_files_v1':
                 message += ' Reports and masks are in the temporary job folder.'
+                for name, status in job.get('eip_status', {}).items():
+                    if not status.startswith('EIP ready'):
+                        self.add_warning(f'{name} — {status}. Keep the temporary job for recovery.')
+                if job.get('eip_status') and all(v.startswith('EIP ready') for v in job['eip_status'].values()):
+                    message += ' EIP ready. Keep the settings JSON with the images.'
             if job.get('accepted_indices'):
                 message += f" {len(job['accepted_indices'])} frames used."
             if hasattr(self, 'started_at'):

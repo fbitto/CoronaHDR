@@ -621,8 +621,11 @@ def run_disk_manifest(recipe, base, output, *, prepare_only=False):
         solved, metrics, rejected, attempts = reviewed_translations(options['registration_review'], original_inputs, reference, requested)
     else:
         local_reference = requested.index(reference)
+        from .alignment_preview import make_publisher
+        preview = make_publisher(auxiliaries, requested, factor)
         local_solved, local_metrics, local_rejected, attempts = solve_translations([auxiliaries[i] for i in requested], local_reference, factor,
-            recipe.get('max_shift', 24), options.get('bridges', True), options.get('cycle_tolerance_px', .5), options.get('geometry_photometry', True))
+            recipe.get('max_shift', 24), options.get('bridges', True), options.get('cycle_tolerance_px', .5), options.get('geometry_photometry', True),
+            preview=preview)
         from .decisions import ask
         if any('exceeds max_shift' in item['reason'] for item in local_rejected):
             wider = max(recipe.get('max_shift', 24), max(auxiliaries[reference].data.shape[:2])*factor)
@@ -632,7 +635,8 @@ def run_disk_manifest(recipe, base, output, *, prepare_only=False):
             if choice == 'Search larger shifts':
                 local_solved, local_metrics, local_rejected, attempts = solve_translations(
                     [auxiliaries[i] for i in requested], local_reference, factor, wider,
-                    options.get('bridges', True), options.get('cycle_tolerance_px', .5), options.get('geometry_photometry', True))
+                    options.get('bridges', True), options.get('cycle_tolerance_px', .5), options.get('geometry_photometry', True),
+                    preview=preview)
                 recipe['max_shift'] = wider
                 (output/'recipe.json').write_text(json.dumps(recipe, indent=2))
         solved = {requested[i]:shift for i,shift in local_solved.items()}
@@ -711,7 +715,7 @@ def run_disk_manifest(recipe, base, output, *, prepare_only=False):
         rows = integration_rows(shape[1], rows)
         with stage('weighted integration and mask export'):
             master = accumulate_tiled(selected, shifts, origin, shape, output, work, rows)
-    metadata = dict(state=ref.metadata['state'], scale='relative camera response per second; no normalization',
+    metadata = dict(reference=reference, state=ref.metadata['state'], scale='relative camera response per second; no normalization',
         missing='NaN; support=0', channel_order='RGB' if ref.data.ndim == 3 else 'mono',
         canvas=policy, origin_reference_yx=list(origin), shape_yx=list(shape))
     if not prepare_only:

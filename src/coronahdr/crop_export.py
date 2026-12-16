@@ -92,6 +92,23 @@ def save_crop(path, destinations, crop, expected_identity=None):
                     fits.PrimaryHDU(np.moveaxis(cropped, -1, 0) if cropped.ndim == 3 else cropped, out_header).writeto(tmp, overwrite=True)
                 else:
                     tifffile.imwrite(tmp, cropped, photometric='rgb' if cropped.ndim == 3 else 'minisblack', metadata={'coronahdr': new})
+            from .exchange import companion, crop_context, digest as file_digest, make_context, portable_context, portable_text
+            parent = portable_context(path, digest)
+            if not parent and path.name in ('master.fits', 'master.tiff') and (path.parent/'coverage.fits').is_file():
+                context = make_context(path)
+                parent = context, context['limb']['output'].get('lunar_margin_px')
+            if parent:
+                context, margin = parent
+                saved = crop_context(context, (x, y, width, height), cropped, digest)
+                groups = {}
+                for tmp, dest in zip(temps, destinations):
+                    sidecar = companion(dest) or dest.with_name(dest.stem+'_settings.json')
+                    groups.setdefault(sidecar, {})[dest.name] = dict(sha256=file_digest(tmp), context=saved)
+                for sidecar, records in groups.items():
+                    with tempfile.NamedTemporaryFile(dir=sidecar.parent, prefix='.coronahdr-crop-', delete=False) as stream:
+                        temps.append(Path(stream.name))
+                        destinations.append(sidecar)
+                        stream.write(portable_text(records, margin).encode())
             after = path.stat()
             if (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns) != identity:
                 raise ValueError('Source image changed while saving the crop')

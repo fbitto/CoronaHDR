@@ -2,6 +2,22 @@
 from pathlib import Path
 import tempfile
 
+JOB_DIRECTORY = 'CoronaHDR Jobs'
+JOB_DIRECTORIES = (JOB_DIRECTORY, '.coronahdr-jobs')
+
+
+def job_bases(location):
+    """Include older hidden jobs without relocating their absolute paths."""
+    for name in JOB_DIRECTORIES:
+        base = Path(location)/name
+        if not base.is_symlink() and not base.is_junction() and base.is_dir():
+            yield base
+
+
+def job_records(location):
+    for base in job_bases(location):
+        yield from base.glob('*/job.json')
+
 
 def project_artifacts():
     return Path(__file__).resolve().parents[2]/'artifacts'

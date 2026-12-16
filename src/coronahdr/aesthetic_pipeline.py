@@ -51,9 +51,10 @@ def matching_image(frame, index):
     return image
 
 
-def recovery_errors(reference, corrected, mask):
-    """Measure worst-channel relative errors only on blocks excluded from both fits."""
+def recovery_errors(reference, corrected, mask, *, center_yx=None):
+    """Test held-out samples in four regions around the reference lunar disk."""
     y, x = np.indices(mask.shape)
+    cy, cx = center_yx if center_yx is not None else (np.array(mask.shape)-1)/2
     held = mask & ((x//16 + y//16) % 2 == 1)
     if held.sum() < 256:
         raise ValueError('Insufficient held-out support')
@@ -65,8 +66,8 @@ def recovery_errors(reference, corrected, mask):
         if not (np.all(scale > 0) and np.isfinite(residual).all() and np.isfinite(scale).all()):
             raise ValueError('Invalid held-out samples')
         return float(np.max(residual / scale))
-    regions = [error(held & a & b) for a in (x < mask.shape[1]/2, x >= mask.shape[1]/2)
-               for b in (y < mask.shape[0]/2, y >= mask.shape[0]/2)]
+    regions = [error(held & a & b) for a in (x < cx, x >= cx)
+               for b in (y < cy, y >= cy)]
     return dict(matched_error=error(held), matched_regional_error=max(regions), samples=int(held.sum()))
 
 
@@ -90,12 +91,41 @@ def match_frame(frames, i, pose, ref, reference, reference_mask, *, validate=Fal
     params = np.column_stack([np.full(3, gain), np.asarray(plane['parameters'])])
     diagnostic = dict(green_gain_fit=fit, shared_gain_source='green channel', plane_fit=plane)
     if validate:
-        diagnostic.update(recovery_errors(reference, corrected, good))
+        # A bin32 sample at (y, x) represents native center (32*y+15.5, 32*x+15.5).
+        ref_x, ref_y, _ = frames[ref].metadata['lunar_disk']
+        center = (np.array([ref_y, ref_x])-15.5)/32
+        diagnostic.update(recovery_errors(reference, corrected, good, center_yx=center))
     return params, diagnostic
 
 
 def passes_recovery(fit):
     return fit['matched_error'] <= .15 and fit['matched_regional_error'] <= .20
+
+
+def completed_cycle_checks(registration, index, metric):
+    """Close triangles with later pair measurements, never composed child poses."""
+    path = metric.get('path', [])
+    factor = registration.get('auxiliary_bin')
+    if len(path) < 2 or path[0] != index or not factor or factor <= 0:
+        return []
+    parent = path[1]
+    allowed = set(registration['geometrically_registered_indices']) - set(path)
+    edges = {}
+    for edge in registration.get('edges', []):
+        if not edge.get('accepted') or edge['parent'] not in (index, parent):
+            continue
+        shift = np.asarray(edge.get('shift_dy_dx'), dtype=float)
+        if shift.shape == (2,) and np.isfinite(shift).all():
+            edges[edge['parent'], edge['child']] = shift
+    direct = edges.get((parent, index))
+    if direct is None:
+        return []
+    checks = []
+    for via in sorted(allowed):
+        if (parent, via) in edges and (index, via) in edges:
+            residual = edges[parent, via] - edges[index, via] - direct
+            checks.append(dict(via=via, disagreement_px=float(np.linalg.norm(residual)*factor)))
+    return checks
 
 
 def assess_candidates(source, report, indices):
@@ -114,8 +144,16 @@ def assess_candidates(source, report, indices):
         metric = candidates[str(i)]
         record = dict(qualified=False)
         disagreement = metric.get('cycle_disagreement_px')
-        if disagreement is None or not 0 <= disagreement <= report['recipe']['processing'].get('cycle_tolerance_px', .5):
+        if disagreement is None:
+            checks = completed_cycle_checks(report['registration'], i, metric)
+            if checks:
+                disagreement = max(check['disagreement_px'] for check in checks)
+                record.update(completed_cycles=checks, cycle_disagreement_px=disagreement)
+        if disagreement is None:
             record['reason'] = 'No second registration path'
+            return record
+        if not 0 <= disagreement <= report['recipe']['processing'].get('cycle_tolerance_px', .5):
+            record['reason'] = 'Registration paths disagree beyond tolerance'
             return record
         pose = np.eye(3)
         pose[:2, 2] = metric['shift_dy_dx']
@@ -233,6 +271,26 @@ def build_aesthetic_hdr(source, review_path, output, *, indices=None, feather=19
         for number, (item, status) in enumerate(ordered_map(process, selected, workers), 1):
             chosen.append(item)
             print(f'Feathering frame {number}/{len(selected)} (cache {status})', flush=True)
+    limb_audit = None
+    if review.get('rotation_refinement') and not use_entry:
+        from .limb_coverage import protect_limb
+        by_index = dict(zip(selected, chosen))
+        with stage('rotation limb coverage'):
+            limb_audit = protect_limb(by_index, poses, review['rotation_refinement'], reference_index)
+        if limb_audit['rollbacks']:
+            reference, reference_mask = matching_image(by_index[reference_index], reference_index)
+            for change in limb_audit['rollbacks']:
+                i = change['index']
+                n = selected.index(i)
+                recovered = review.get('recovery', {}).get(str(i), {}).get('qualified', False)
+                params[n], diagnostic = match_frame(by_index, i, poses[i], reference_index,
+                    reference, reference_mask, validate=recovered)
+                if recovered and not passes_recovery(diagnostic):
+                    raise ValueError(f'Frame {i} failed matching after coverage rollback')
+                diagnostics[n] = dict(input_index=i, parameters=params[n].tolist(), fit=diagnostic)
+                print(f'Frame {i}: restored previous geometry for limb coverage', flush=True)
+            del reference, reference_mask
+            (output/'matching.json').write_text(json.dumps(dict(domain_yx=domain, records=diagnostics), indent=2)+'\n')
     if review.get('alignment') == 'ael_visual':
         from .streaming import output_canvas
         origin, shape = output_canvas(chosen, [poses[i] for i in selected], 'union')
@@ -308,6 +366,14 @@ def build_aesthetic_hdr(source, review_path, output, *, indices=None, feather=19
                   auxiliary_provenance='Rebuilt from source-hash-verified prepared RGB; factor8 means, factor32 matching',
                   python='3.14.8', executable=sys.executable,
                   versions={name: version(name) for name in ('coronahdr', 'numpy', 'scipy', 'scikit-image', 'astropy', 'tifffile', 'rawpy')})
+    if limb_audit is not None:
+        result['limb_coverage'] = limb_audit
+        if limb_audit['remaining_new_enclosed_pixels']:
+            warnings.append('New enclosed limb gaps remain after checking available previous poses.')
+    if 'rotation_refinement' in review:
+        result['rotation_settings'] = review.get('rotation_settings', {})
+        result['rotation_refinement'] = {str(i): review['rotation_refinement'][str(i)] for i in selected}
+        result['recovered_indices'] = [i for i in selected if review.get('recovery', {}).get(str(i), {}).get('qualified')]
     if lunar_margin is not None:
         result['output']['lunar_margin_px'] = lunar_margin
         result['recipe']['aesthetic']['lunar_margin_px'] = lunar_margin

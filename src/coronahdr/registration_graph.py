@@ -41,13 +41,15 @@ def radiometry(reference, moving, displacement):
                 interpretation='Slope/offset fit is diagnostic only; it does not establish a causal correction')
 
 
-def solve_translations(auxiliaries, reference, factor, max_shift, bridges=True, cycle_tolerance=.5, geometry_photometry=False):
+def solve_translations(auxiliaries, reference, factor, max_shift, bridges=True, cycle_tolerance=.5, geometry_photometry=False,
+                       *, preview=None):
     n = len(auxiliaries)
     if not 0 <= reference < n:
         raise ValueError('Invalid registration reference')
     solved = {reference: np.zeros(2)}
     metrics = {reference: dict(reference=True, shift_dy_dx=[0., 0.], path=[reference])}
     failures, edges, attempts = {}, {}, []
+    surfaces = {}
     pending = set(range(n))-{reference}
     while pending:
         progress = False
@@ -59,10 +61,15 @@ def solve_translations(auxiliaries, reference, factor, max_shift, bridges=True, 
                     outcome = edges[parent, child]
                 else:
                     try:
-                        delta, quality = register(auxiliaries[parent], auxiliaries[child], max_shift/factor, fit_photometry=True) if geometry_photometry else register(auxiliaries[parent], auxiliaries[child], max_shift/factor)
+                        options = {'fit_photometry': True} if geometry_photometry else {}
+                        if preview is not None:
+                            options['preview'] = {}
+                        delta, quality = register(auxiliaries[parent], auxiliaries[child], max_shift/factor, **options)
                         delta = delta*factor
                         quality['radiometry'] = radiometry(auxiliaries[parent], auxiliaries[child], delta/factor)
                         outcome = (delta, quality)
+                        if preview is not None and 'scores' in options['preview']:
+                            surfaces[parent, child] = options['preview']['scores']
                         attempts.append(dict(parent=parent, child=child, accepted=True, **quality))
                     except ValueError as error:
                         outcome = str(error)
@@ -89,6 +96,10 @@ def solve_translations(auxiliaries, reference, factor, max_shift, bridges=True, 
             metrics[child] = dict(quality, shift_dy_dx=composed.tolist(), parent=parent,
                 path=[child, *metrics[parent]['path']], cycle_disagreement_px=disagreement,
                 consistency_status='two paths checked' if disagreement is not None else 'single path; no independent cycle available')
+            if (parent, child) in surfaces:
+                preview(metrics[child], composed-solved[parent], surfaces[parent, child])
+            for candidate, *_ in candidates:
+                surfaces.pop((candidate, child), None)
             pending.remove(child)
             progress = True
         if not progress:

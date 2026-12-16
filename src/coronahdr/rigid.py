@@ -41,11 +41,11 @@ def matrix_distance(a,b,points):
     return float(np.linalg.norm(apply_points(a,points)-apply_points(b,points),axis=1).max())
 
 
-def measure_rigid(reference,moving,initial_shift,factor,roi,tolerance=1.):
+def measure_rigid(reference,moving,initial_shift,factor,roi,tolerance=1., *, max_angle=1.5):
     initial_shift=np.asarray(initial_shift,dtype=float)
     rm,mm=valid_mask(reference),valid_mask(moving)
     quality=audit_rotation(reference.mono/reference.scale,moving.mono/moving.scale,rm,mm,
-        initial_shift/factor,max_angle=1.5,guard_pixels=8,minimum_samples=256)
+        initial_shift/factor,max_angle=max_angle,guard_pixels=8,minimum_samples=256)
     measured=matrix_yx(rm.shape,quality['shift_yx'],quality['angle_deg'])
     independent=matrix_yx(rm.shape,quality['independent_shift_yx'],quality['independent_angle_deg'])
     split=factor*matrix_distance(measured,independent,control_points(rm.shape))

@@ -146,7 +146,7 @@ def run_manifest(manifest_path, output, *, prepare_only=False):
     frames, calibration_masters = prepare_recipe(recipe, manifest_path.parent)
     master, maps, metrics, per_frame, reference = combine(frames, recipe.get('reference'), recipe.get('max_shift', 24))
     output.mkdir(parents=True)
-    metadata = dict(state=frames[0].metadata['state'], scale='relative response per second; no normalization',
+    metadata = dict(reference=reference, origin_reference_yx=[0, 0], shape_yx=list(master.shape[:2]), state=frames[0].metadata['state'], scale='relative response per second; no normalization',
                     missing='NaN; support=0', channel_order='RGB' if master.ndim == 3 else 'mono')
     for extension in ('fits', 'tiff'):
         write_image(output / f'master.{extension}', master, metadata)
@@ -164,7 +164,7 @@ def run_manifest(manifest_path, output, *, prepare_only=False):
             for index, master in enumerate(masters):
                 unit = '1' if role == 'flat' else 'detector response'
                 write_image(folder / f'{role}_{index:03d}.fits', master.data, dict(master.metadata, unit=unit))
-    report = dict(recipe=recipe, reference=reference, suggested_reference=suggest_reference(frames),
+    report = dict(recipe=recipe, reference=reference, accepted_indices=list(range(len(frames))), suggested_reference=suggest_reference(frames),
                   inputs=[dict(path=str(f.path), metadata=f.metadata) for f in frames],
                   versions={name: importlib.metadata.version(name) for name in
                             ('coronahdr', 'numpy', 'scipy', 'scikit-image', 'astropy', 'tifffile', 'rawpy')},

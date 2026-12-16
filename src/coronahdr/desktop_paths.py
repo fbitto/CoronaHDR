@@ -1,5 +1,6 @@
 """Portable directory pickers for desktop inputs and outputs."""
 from pathlib import Path
+from PySide6.QtCore import Qt
 
 from PySide6.QtWidgets import QApplication, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QLabel, QLineEdit, QVBoxLayout
 
@@ -21,7 +22,9 @@ def _prompt(parent, title, message, choices=None, text=''):
         control.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         control.setMinimumContentsLength(20)
         control.addItems(choices)
-        control.setToolTip('Review the options before confirming. The selection takes effect when you click OK.')
+        for i in range(control.count()):
+            control.setItemData(i, control.itemText(i), Qt.ItemDataRole.ToolTipRole)
+        control.setToolTip('Select an option, then click OK to continue with that choice.')
     layout.addWidget(control)
     buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
     buttons.button(QDialogButtonBox.StandardButton.Ok).setToolTip('Use the entered name.' if choices is None else 'Apply the selected option.')

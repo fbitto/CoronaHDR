@@ -11,6 +11,7 @@ from uuid import uuid4
 from datetime import datetime, timezone
 
 from .aesthetic_pipeline import select_frames
+from .work_paths import JOB_DIRECTORY, job_records
 
 
 def output_path(destination, *, allow_existing_products=False):
@@ -35,11 +36,15 @@ def job_directories(destination, temporary, *, results_in_temporary=False):
     temporary = Path(temporary).resolve() if temporary else destination.parent.resolve()
     if not temporary.is_dir():
         raise ValueError('Choose an existing temporary files folder')
-    if results_in_temporary and (temporary/'.coronahdr-jobs').is_relative_to(destination.resolve()):
+    base = temporary/JOB_DIRECTORY
+    result_base = base if results_in_temporary else destination.parent/JOB_DIRECTORY
+    if any(p.is_symlink() or p.is_junction() for p in (base, result_base)):
+        raise ValueError('Choose a storage location without a linked CoronaHDR Jobs folder')
+    if results_in_temporary and base.is_relative_to(destination.resolve()):
         raise ValueError('Choose a temporary files folder outside the output folder')
     identifier = uuid4().hex
-    root = temporary/'.coronahdr-jobs'/identifier
-    result = root/'result' if results_in_temporary else destination.parent/'.coronahdr-jobs'/identifier/'result'
+    root = base/identifier
+    result = result_base/identifier/'result'
     root.mkdir(parents=True)
     result.parent.mkdir(parents=True, exist_ok=True)
     return root, result
@@ -130,7 +135,7 @@ class OutputNameConflict(ValueError):
     pass
 
 
-def final_output_names(mode, base, output_format='both'):
+def final_output_names(mode, base, output_format='both', highlights=False):
     if mode not in ('scientific', 'aesthetic', 'both'):
         raise ValueError('HDR mode must be aesthetic, scientific, or both')
     modes = ('scientific', 'aesthetic') if mode == 'both' else (mode,)
@@ -138,8 +143,15 @@ def final_output_names(mode, base, output_format='both'):
         raise ValueError('Output format must be FITS, TIFF, or both')
     extensions = ('fits', 'tiff') if output_format == 'both' else (output_format,)
     base = output_base_name(base or 'CoronaHDR')
-    return {f'{base}_{item}.{ext}': (f'{item}/master.{ext}' if mode == 'both' else f'master.{ext}')
+    names = {f'{base}_{item}.{ext}': (f'{item}/master.{ext}' if mode == 'both' else f'master.{ext}')
             for item in modes for ext in extensions}
+    if highlights and 'aesthetic' in modes:
+        prefix = 'aesthetic/' if mode == 'both' else ''
+        names[f'{base}_aesthetic_highlights_sources.csv'] = f'{prefix}highlights_sources.csv'
+        for ext in extensions:
+            for product in ('highlights', 'highlights_mask'):
+                names[f'{base}_aesthetic_{product}.{ext}'] = f'{prefix}{product}.{ext}'
+    return names
 
 
 def final_log_name(base, mode):
@@ -148,11 +160,11 @@ def final_log_name(base, mode):
     return f'{output_base_name(base or "CoronaHDR")}_{mode}.log'
 
 
-def validate_folder_targets(destination, mode, base, *, standalone=False, output_format='both', check_settings=True):
+def validate_folder_targets(destination, mode, base, *, standalone=False, output_format='both', check_settings=True, highlights=False):
     if not destination.is_dir():
         return
     if standalone:
-        names = (*final_output_names(mode, base, output_format), final_log_name(base, mode))
+        names = (*final_output_names(mode, base, output_format, highlights), final_log_name(base, mode))
         if check_settings:
             names += (f'{output_base_name(base or "CoronaHDR")}_settings.json',)
         for name in names:
@@ -186,7 +198,7 @@ def validate_raw_folders(folders):
                              'Choose a folder containing only original RAW images and no subfolders.')
 
 
-def create_folder_job(folders, *, mode='aesthetic', bias_fallback=False, save_intermediates=(), detect_hot_pixels=False, lunar_margin=0, temporary=None, destination=None, base_name='', alignment='conservative', output_format='both'):
+def create_folder_job(folders, *, mode='aesthetic', bias_fallback=False, save_intermediates=(), detect_hot_pixels=False, lunar_margin=0, temporary=None, destination=None, base_name='', alignment='conservative', output_format='both', rotation_passes=2, highlight_recovery=False):
     from .lunar import validate_margin
     from .work_paths import default_work_directory, work_exclusion_root
     validate_margin(lunar_margin)
@@ -199,13 +211,17 @@ def create_folder_job(folders, *, mode='aesthetic', bias_fallback=False, save_in
                               allow_existing_products=True)
     if mode not in ('aesthetic', 'scientific', 'both'):
         raise ValueError('HDR mode must be aesthetic, scientific, or both')
+    if type(highlight_recovery) is not bool or (highlight_recovery and mode == 'scientific'):
+        raise ValueError('Prominence highlight recovery requires aesthetic output')
+    if type(rotation_passes) is not int or rotation_passes not in (1, 2, 3):
+        raise ValueError('Choose one, two or three rotation passes')
     if alignment not in ('conservative', 'ael_visual'):
         raise ValueError('Unknown alignment choice')
     if alignment == 'ael_visual' and mode == 'scientific':
         raise ValueError('AEL-style visual alignment is available only for aesthetic output; choose conservative alignment for scientific output')
     base_name = output_base_name(base_name)
     final_output_names(mode, base_name, output_format)
-    validate_folder_targets(destination, mode, base_name, standalone=True, output_format=output_format)
+    validate_folder_targets(destination, mode, base_name, standalone=True, output_format=output_format, highlights=highlight_recovery)
     if isinstance(save_intermediates, str) or set(save_intermediates)-{'calibrated', 'debayered', 'registered'}:
         raise ValueError('Unknown intermediate image stage')
     if type(bias_fallback) is not bool:
@@ -231,14 +247,14 @@ def create_folder_job(folders, *, mode='aesthetic', bias_fallback=False, save_in
                work=str(root), destination=str(destination), result=str(result),
                status='ready', kind='folders', hdr_mode=mode, bias_fallback=bias_fallback,
                save_intermediates=list(dict.fromkeys(save_intermediates)), detect_hot_pixels=detect_hot_pixels,
-               lunar_margin_px=lunar_margin, output_base_name=base_name, alignment=alignment,
+               lunar_margin_px=lunar_margin, output_base_name=base_name, alignment=alignment, rotation_passes=rotation_passes, highlight_recovery=highlight_recovery,
                publication='standalone_final_files_v1', output_format=output_format)
     path = root/'job.json'
     settings_path = destination/f'{base_name or "CoronaHDR"}_settings.json'
     settings = dict(format='coronahdr-folder-settings', version=1, folders=job['folders'], settings=dict(
         mode=mode, bias_fallback=bias_fallback, save_intermediates=job['save_intermediates'],
         detect_hot_pixels=detect_hot_pixels, lunar_margin=lunar_margin, temporary=str(root.parent.parent),
-        destination=str(destination), base_name=base_name, alignment=alignment, output_format=output_format))
+        destination=str(destination), base_name=base_name, alignment=alignment, rotation_passes=rotation_passes, highlight_recovery=highlight_recovery, output_format=output_format))
     created_settings = False
     try:
         destination.mkdir(exist_ok=True)
@@ -311,7 +327,7 @@ def unfinished_jobs(temporary, *, include_completed=False):
     if not temporary or not str(temporary).strip():
         return []
     found = []
-    for path in (Path(temporary)/'.coronahdr-jobs').glob('*/job.json'):
+    for path in job_records(temporary):
         try:
             job = json.loads(path.read_text())
             if (job.get('kind') != 'folders' or job.get('status') == 'resumed' or
@@ -345,7 +361,8 @@ def resume_folder_job(path, *, destination=None, base_name=None):
         settings_path = destination/f'{base or "CoronaHDR"}_settings.json'
         existing_settings = job.get('settings_path') == str(settings_path)
         validate_folder_targets(destination, job.get('hdr_mode', 'aesthetic'), base, standalone=standalone,
-                                output_format=job.get('output_format', 'both'), check_settings=not existing_settings)
+                                output_format=job.get('output_format', 'both'), check_settings=not existing_settings,
+                                highlights=job.get('highlight_recovery', False))
         root, result = job_directories(destination, path.parent.parent.parent, results_in_temporary=standalone)
         # Keep the earliest incomplete acquisition reachable over repeated retries.
         acquisition = path.parent/'acquisition'
@@ -399,7 +416,8 @@ def is_published(job):
     destination, result = Path(job['destination']), Path(job['result'])
     if job.get('publication') in ('standalone_final_files_v1', 'copied_results_v1'):
         recorded = job.get('published_files', {})
-        expected = final_output_names(job.get('hdr_mode', 'aesthetic'), job.get('output_base_name', ''), job.get('output_format', 'both'))
+        expected = final_output_names(job.get('hdr_mode', 'aesthetic'), job.get('output_base_name', ''), job.get('output_format', 'both'),
+                                      highlights=bool(job.get('highlight_pixels')))
         if job['publication'] == 'copied_results_v1':
             if not set(required_result_files(job)).issubset(recorded):
                 return False
@@ -471,8 +489,9 @@ def publish_final_files(path, job, files=None):
     mode, base = job.get('hdr_mode', 'aesthetic'), job.get('output_base_name', '')
     output_format = job.get('output_format', 'both')
     if files is None:
-        files = final_output_names(mode, base, output_format)
-        validate_folder_targets(destination, mode, base, standalone=True, output_format=output_format, check_settings=False)
+        files = final_output_names(mode, base, output_format, highlights=bool(job.get('highlight_pixels')))
+        validate_folder_targets(destination, mode, base, standalone=True, output_format=output_format, check_settings=False,
+                                highlights=bool(job.get('highlight_pixels')))
     else:
         for name in files:
             target = destination/Path(name).parts[0]
@@ -522,33 +541,55 @@ def publish_final_files(path, job, files=None):
                     raise OutputNameConflict(f'Output already contains {name}. Choose a different base name.') from None
                 created[index] = (target, device, inode)
         settings_path = Path(job['settings_path']) if job.get('settings_path') else None
+        if job.get('publication') == 'standalone_final_files_v1' or settings_path:
+            job['eip_status'] = {name: 'Image only' for name in files}
         if settings_path and settings_path.is_file():
-            from .corona_filters import job_filter_context
-            import base64
-            import zlib
-            import numpy as np
-            from astropy.io import fits
+            from .exchange import make_context, settings_text
             settings = json.loads(settings_path.read_text(encoding='utf-8'))
-            records = {}
+            records = settings.setdefault('filter_data', {})
+            for name in files:
+                records.pop(name, None)
+            cache = {}
             for name, relative in files.items():
+                source = result/relative
+                if source.stem in ('highlights_mask','highlights_sources'):
+                    continue
                 try:
-                    context = job_filter_context(result/relative)
-                    with fits.open(context['coverage'], memmap=True) as hdus:
-                        coverage = np.asarray(hdus[0].data) >= .5*context['count']
-                        shape = list(coverage.shape)
-                        bits = base64.b64encode(zlib.compress(np.packbits(coverage).tobytes())).decode('ascii')
-                    saved = dict(coverage_bits=bits, coverage_shape=shape, moon=context['moon'],
-                                 sun=context['sun'], margin=context['margin'])
+                    if source.parent not in cache:
+                        cache[source.parent] = make_context(source)
+                    saved = cache[source.parent]
                     records[name] = dict(sha256=digests[name], context=saved)
-                except (OSError, ValueError, KeyError, TypeError) as error:
+                    limb = saved['limb']
+                    if 'swept_bits' not in limb or 'warning' in limb or saved['margin'] is None:
+                        status = 'Partial metadata'
+                    else:
+                        status = f"EIP ready ({limb['swept_pixels']} moving-limb pixels)"
+                    job['eip_status'][name] = status
+                except (OSError, ValueError, KeyError, TypeError, IndexError) as error:
+                    job['eip_status'][name] = f'Image only ({error})'
                     print(f'WARNING: Could not preserve filter coverage for {name}: {error}', flush=True)
             if records:
-                settings['filter_data'] = records
+                try:
+                    payload = settings_text(settings)
+                except ValueError:
+                    # Preserve the linear images and the legacy geometry on very large jobs.
+                    for name in files:
+                        if name in records:
+                            records[name]['context'].pop('limb', None)
+                            job['eip_status'][name] = 'Partial metadata (export separately for moving-limb data)'
+                    try:
+                        payload = settings_text(settings)
+                    except ValueError:
+                        for name in files:
+                            records.pop(name, None)
+                            job['eip_status'][name] = 'Image only (EIP settings exceed 64 MiB)'
+                        payload = settings_text(settings)
                 temp_settings = settings_path.with_name(f'.{settings_path.name}.{uuid4().hex}.tmp')
                 try:
-                    with temp_settings.open('x', encoding='utf-8') as stream:
-                        json.dump(settings, stream, indent=2)
-                        stream.write('\n')
+                    with temp_settings.open('x', encoding='utf-8', newline='\n') as stream:
+                        stream.write(payload)
+                    if temp_settings.read_text(encoding='utf-8') != payload:
+                        raise OSError('Failed to verify EIP settings')
                     temp_settings.replace(settings_path)
                 finally:
                     temp_settings.unlink(missing_ok=True)

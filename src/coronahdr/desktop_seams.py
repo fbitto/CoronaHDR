@@ -75,7 +75,7 @@ class SeamDialog(QDialog):
         self.native.setToolTip('Switch between the fitted view and native resolution. Use the scrollbars to inspect neighboring pixels at full size.')
         self.native.setCheckable(True)
         peak = QPushButton('Peak share change')
-        peak.setToolTip('Jump to the largest change in frame contributions at native resolution. A large change alone does not establish a visible seam.')
+        peak.setToolTip('Center the strongest change in frame weights at native resolution. Turn off orange to see whether brightness also jumps.')
         for button in (self.show_overlay, self.native, peak):
             controls.addWidget(button)
         self.area = QScrollArea()

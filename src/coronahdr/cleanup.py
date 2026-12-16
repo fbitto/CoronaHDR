@@ -10,6 +10,7 @@ import stat
 from datetime import datetime, timezone
 
 from .desktop_jobs import is_published
+from .work_paths import job_bases
 
 
 def _strings(value):
@@ -59,10 +60,7 @@ def scan_jobs(locations, progress=lambda message: None):
         if not location.is_dir():
             unavailable.append(str(location))
             continue
-        base = (location/'.coronahdr-jobs')
-        if base.is_symlink() or base.is_junction() or not base.is_dir():
-            continue
-        for root in sorted(base.iterdir()):
+        for root in sorted(root for base in job_bases(location) for root in base.iterdir()):
             if root.is_symlink() or root.is_junction() or not root.is_dir() or not re.fullmatch(r'[0-9a-f]{32}', root.name):
                 continue
             real = root.resolve()

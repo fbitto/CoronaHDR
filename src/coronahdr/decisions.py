@@ -33,7 +33,7 @@ def review_frames(rows):
 
 def select_qualified_frames(rows):
     """Select among qualified frames without restoring rejected frames."""
-    qualified = {row['index'] for row in rows if row['status'] == 'accepted'}
+    qualified = {row['index'] for row in rows if row['status'] == 'accepted' or (row['status'] == 'recoverable' and row.get('include_recovered'))}
     required = {row['index'] for row in rows if row.get('reference')}
     if os.environ.get('CORONAHDR_INTERACTIVE') != '1':
         return [row['index'] for row in rows if row['index'] in qualified]

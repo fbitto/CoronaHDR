@@ -307,3 +307,15 @@ def test_missing_output_is_labeled_and_cannot_be_opened(tmp_path, monkeypatch):
     dialog.job_menu(dialog.table.visualItemRect(dialog.table.item(0, 6)).center())
     assert captured == [(str(tmp_path/'missing'), str(root), False)]
     dialog.close()
+
+
+def test_visible_and_legacy_jobs_share_resume_and_cleanup(tmp_path):
+    from coronahdr.desktop_jobs import job_directories, unfinished_jobs
+    old, output = make_job(tmp_path, 1, kind='folders')
+    new, result = job_directories(output, tmp_path, results_in_temporary=True)
+    assert new.parent == tmp_path/'CoronaHDR Jobs'
+    assert result == new/'result'
+    (new/'job.json').write_text(json.dumps(dict(kind='folders', status='failed',
+        destination=str(output), result=str(result))))
+    assert {path.parent for path, job in unfinished_jobs(tmp_path)} == {old, new}
+    assert {Path(row['path']) for row in scan_jobs([tmp_path])['jobs']} == {old, new}

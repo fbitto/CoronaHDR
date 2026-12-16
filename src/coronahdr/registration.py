@@ -17,13 +17,33 @@ def valid_mask(frame):
     return masks['coverage'] & ~(masks['lunar'] | masks['saturation'] | masks['low_signal'] | masks['defective'])
 
 
-def register(reference, moving, max_shift=24, fit_photometry=False):
+def _coarse_shift(r, m, rm, mm, preview):
+    if preview is not None and r.shape == m.shape:
+        # Same masked FFT and tie handling as skimage's phase_cross_correlation.
+        # Retain only the neighbourhood of the maximum, without a second FFT.
+        try:
+            from skimage.registration._masked_phase_cross_correlation import cross_correlate_masked
+        except ImportError:
+            pass
+        else:
+            scores = cross_correlate_masked(m, r, mm, rm, axes=(0, 1), mode='full', overlap_ratio=.4)
+            peaks = np.argwhere(scores == scores.max())
+            coarse = -(peaks.mean(axis=0) - np.array(r.shape) + 1)
+            if len(peaks) == 1:
+                y, x = peaks[0]
+                radius = min(32, y, x, scores.shape[0]-1-y, scores.shape[1]-1-x)
+                if radius >= 2:
+                    preview['scores'] = scores[y-radius:y+radius+1, x-radius:x+radius+1][::-1, ::-1].copy()
+            return coarse
+    return phase_cross_correlation(r, m, reference_mask=rm, moving_mask=mm, overlap_ratio=.4)[0]
+
+
+def register(reference, moving, max_shift=24, fit_photometry=False, *, preview=None):
     rm, mm = valid_mask(reference), valid_mask(moving)
     # Only auxiliary registration images are smoothed; linear source samples stay intact.
     r = gaussian_filter(np.where(rm, reference.mono/reference.scale, 0), 1)
     m = gaussian_filter(np.where(mm, moving.mono/moving.scale, 0), 1)
-    coarse, _, _ = phase_cross_correlation(r, m, reference_mask=rm, moving_mask=mm,
-                                            overlap_ratio=.4)
+    coarse = _coarse_shift(r, m, rm, mm, preview)
     if np.max(np.abs(coarse)) > max_shift:
         raise ValueError('Registration exceeds max_shift; increase the shift limit or select a closer reference')
     common = binary_erosion(rm & (translate(mm, coarse, 0) > .5), iterations=8)

@@ -7,7 +7,7 @@ import tifffile
 from astropy.io import fits
 from PySide6.QtCore import QObject, QPoint, QRect, QRunnable, QThreadPool, Qt, Signal
 from PySide6.QtGui import QColor, QImage, QPainter, QPen
-from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QGridLayout, QHBoxLayout, QLabel, QPushButton, QScrollArea,
+from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QGridLayout, QHBoxLayout, QLabel, QPushButton, QScrollArea,
                                QFileDialog, QProgressBar, QSlider, QVBoxLayout, QWidget, QDialog, QDialogButtonBox, QDoubleSpinBox, QFormLayout, QSpinBox, QToolButton, QSizePolicy)
 from .desktop_style import label_tooltips, scroll_tooltips
 from .desktop_paths import ask_choice
@@ -26,7 +26,7 @@ def hdr_display(data, high, gains, levels):
     return np.clip(values, 0., 1.), valid
 
 
-def render_preview(path, stretch=0, gains=None, levels=None, filter_config=None, *, diagnostics=None, native_detail=False):
+def render_preview(path, stretch=0, gains=None, levels=None, filter_config=None, *, diagnostics=None, mask_only=False):
     """Render native samples without modifying the FITS/TIFF source."""
     path = Path(path)
     if filter_config:
@@ -96,7 +96,7 @@ def render_preview(path, stretch=0, gains=None, levels=None, filter_config=None,
         if filter_config:
             from .corona_filters import image_filter_layers
             filter_data = image_filter_layers(array, filter_config, max_side=1000,
-                                              diagnostics=diagnostics, mask_only=native_detail)
+                                              diagnostics=diagnostics, mask_only=mask_only)
         rgb = np.empty((height, width, 3), dtype=np.uint8)
         for start in range(0, height, 128):
             data = np.asarray(array[start:start+128], dtype=np.float64)
@@ -128,13 +128,13 @@ class PreviewSignals(QObject):
 
 
 class PreviewTask(QRunnable):
-    def __init__(self, role, path, stretch, gains, generation, levels=None, filter_config=None, native_detail=False):
+    def __init__(self, role, path, stretch, gains, generation, levels=None, filter_config=None, mask_only=False):
         super().__init__()
         self.setAutoDelete(False)
         self.role, self.path, self.stretch, self.gains, self.generation = role, path, stretch, gains, generation
         self.levels = levels
         self.filter_config = filter_config
-        self.native_detail = native_detail
+        self.mask_only = mask_only
         self.filter_diagnostics = {}
         try:
             stat = Path(path).stat()
@@ -146,7 +146,7 @@ class PreviewTask(QRunnable):
     def run(self):
         try:
             result = render_preview(self.path, self.stretch, self.gains, self.levels, self.filter_config,
-                                    diagnostics=self.filter_diagnostics, native_detail=self.native_detail) if self.filter_config else render_preview(self.path, self.stretch, self.gains, self.levels)
+                                    diagnostics=self.filter_diagnostics, mask_only=self.mask_only) if self.filter_config else render_preview(self.path, self.stretch, self.gains, self.levels)
             mask = self.filter_diagnostics.pop('mask', None)
             if mask is not None:
                 pixels = mask.astype(np.uint8)
@@ -356,13 +356,13 @@ class HDRPreview(QWidget):
             button.setToolTip({
                 'fit': 'Fit the whole image or applied crop in the preview. Enabled corona filters are visible.',
                 .5: 'Show the image at half size with enabled corona filters. Drag to pan if it extends beyond the window.',
-                1.: 'Inspect native pixels with corona filters hidden. Nonlinear export still includes enabled filters.',
-                2.: 'Double the native view to inspect edges and gaps. Corona filters are hidden here and still applied to nonlinear export.'}[mode])
+                1.: 'Inspect native pixels with enabled corona filters.',
+                2.: 'Double the native view to inspect edges and gaps. Enabled corona filters remain visible.'}[mode])
             button.clicked.connect(lambda checked=False, value=mode: self.set_zoom(value))
             button.setMaximumWidth(75)
             controls.addWidget(button)
         self.neutral = QCheckBox('Color neutralization')
-        self.neutral.setToolTip('Apply corona-derived channel gains to the preview and nonlinear export. This can change prominence color and is not photometric calibration; the linear master is unchanged.')
+        self.neutral.setToolTip('Balance RGB using the corona as a neutral reference. Turn off to compare prominence colors. Affects the preview and stretched image only.')
         self.neutral.toggled.connect(self.refresh)
         controls.addStretch()
         layout.addLayout(controls)
@@ -372,7 +372,7 @@ class HDRPreview(QWidget):
         self.adjustment_labels = {}
         filter_row = QHBoxLayout()
         self.filter_checkbox = QCheckBox('AEL corona filters')
-        self.filter_checkbox.setToolTip('Review the lunar and solar positions before applying contrast filters. See the effect at Fit or 50%. Enabled filters also apply to nonlinear export. The linear master stays unchanged.')
+        self.filter_checkbox.setToolTip('Review the Moon and Sun positions, then enhance coronal contrast. Every zoom uses the same quick preview. Save stretched image computes the filters at full resolution.')
         self.filter_checkbox.toggled.connect(self.filter_toggled)
         self.filter_checkbox.setFixedWidth(label_width)
         filter_row.addWidget(self.filter_checkbox)
@@ -389,14 +389,19 @@ class HDRPreview(QWidget):
         self.filter_strength.valueChanged.connect(lambda value: self.filter_value.setText(f'{value}%'))
         filter_row.addWidget(self.filter_value)
         filter_layout.addLayout(filter_row)
+        self.unfiltered = QCheckBox('Show unfiltered preview')
+        self.unfiltered.setToolTip('Temporarily hide filters at any zoom. Stretch and color stay the same. To save an unfiltered image, turn off AEL corona filters.')
+        self.unfiltered.setEnabled(False)
+        self.unfiltered.toggled.connect(lambda _: self.refresh())
+        filter_layout.addWidget(self.unfiltered)
         self.outer_corona = QCheckBox('Outer corona')
-        self.outer_corona.setToolTip('Enable AEL corona filters first. This optional layer increases broad contrast beyond two solar radii. Toggle it at Fit or 50% to check for stronger sky gradients or dark edges around streamers.')
+        self.outer_corona.setToolTip('Enable AEL corona filters first. This optional layer increases broad contrast beyond two solar radii. Toggle it at any zoom to check for stronger sky gradients or dark edges around streamers.')
         self.outer_corona.setEnabled(False)
         self.filter_checkbox.toggled.connect(self.outer_corona.setEnabled)
         self.outer_corona.toggled.connect(lambda _: self.refresh() if self.filter_context else None)
         filter_layout.addWidget(self.outer_corona)
-        self.show_prominence_mask = QCheckBox('Show prominence mask')
-        self.show_prominence_mask.setToolTip('Enable Protect prominences in ACHF during filter setup. Inspect the highlighted limb and prominences at 100% or 200% for missed or overprotected detail. The overlay stays out of exports.')
+        self.show_prominence_mask = QCheckBox('Show protected limb and prominences')
+        self.show_prominence_mask.setToolTip('Orange marks protected pixels near the moving Moon and any extra ACHF protection. Check the edge at 100% or 200%. This overlay is never exported.')
         self.show_prominence_mask.setEnabled(False)
         self.show_prominence_mask.toggled.connect(self.update_views)
         filter_layout.addWidget(self.show_prominence_mask)
@@ -516,8 +521,12 @@ class HDRPreview(QWidget):
         self.save_crop_button.clicked.connect(self.choose_crop_export)
         self.save_crop_button.setEnabled(False)
         crop_layout.addWidget(self.save_crop_button)
+        self.eip_button = QPushButton('Export full master for EIP…')
+        self.eip_button.setToolTip('Copy the open linear image and its settings for Eclipse Image Processor. Open _aesthetic_highlights first to include prominence recovery. Preview filters, stretch and crop are excluded.')
+        self.eip_button.clicked.connect(self.choose_eip_export)
+        filter_layout.addWidget(self.eip_button)
         self.export_button = QPushButton('Save stretched image…')
-        self.export_button.setToolTip('Save a 16-bit nonlinear image and a separate validity mask. The export uses the applied crop, stretch, color settings and enabled filters, even when zoom hides them. The linear master stays unchanged.')
+        self.export_button.setToolTip('Save a 16-bit stretched image and a validity mask. Includes the applied crop, color adjustments and enabled filters even during unfiltered comparison. Zoom has no effect.')
         self.export_button.setEnabled(False)
         self.export_button.clicked.connect(self.choose_export)
         section_view = QScrollArea()
@@ -603,12 +612,12 @@ class HDRPreview(QWidget):
         gains = self.gains if self.neutral.isChecked() else None
         if any(task.role == role for task in self.tasks):
             return
-        native_detail = self.zoom in (1., 2.)
+        mask_only = self.unfiltered.isChecked()
         options = self.filter_options()
-        if native_detail and not (options and options.get('protect_achf')):
+        if mask_only and not (options and (options.get('protect_achf') or options.get('limb') or options.get('track'))):
             options = None
         task = PreviewTask(role, path, self.sliders[role].value(), gains, self.generations[role],
-                           levels=self.levels(), filter_config=options, native_detail=native_detail)
+                           levels=self.levels(), filter_config=options, mask_only=mask_only)
         self.tasks.add(task)
         self.update_activity()
         task.signals.done.connect(self.finished)
@@ -623,6 +632,8 @@ class HDRPreview(QWidget):
     def filter_toggled(self, enabled):
         self.filter_setup_generation += 1
         if not enabled:
+            self.unfiltered.setEnabled(False)
+            self.unfiltered.setChecked(False)
             self.filter_diagnostics = {}
             self.show_prominence_mask.setEnabled(False)
             self.show_prominence_mask.setChecked(False)
@@ -685,6 +696,50 @@ class HDRPreview(QWidget):
             form.addRow(title, box)
             form.labelForField(box).setToolTip(tips[key])
             boxes[key] = box
+        boundary = QComboBox()
+        fit = context.get('fit')
+        if fit:
+            boundary.addItem('Observed gap', 'contour')
+            boundary.addItem('Fitted ellipse', 'ellipse')
+        boundary.addItem('Moon circle + motion margin', 'circle')
+        boundary.addItem('Manual ellipse', 'manual')
+        explanations = {
+            'contour': 'Follow the measured outline of missing pixels, including irregular edges.',
+            'ellipse': 'Use a smooth ellipse fitted to the missing region. Check for exposed edges.',
+            'circle': 'Protect a circle around the Moon. Increase the motion margin if the edge shows a bright ring.',
+            'manual': 'Set the center, two semiaxes and angle below to position the protected region.',
+        }
+        for index in range(boundary.count()):
+            boundary.setItemData(index, explanations[boundary.itemData(index)], Qt.ItemDataRole.ToolTipRole)
+        boundary.setToolTip('The observed gap follows the missing pixels. The motion margin applies only to the circle. Measured moving-limb pixels retain the original stretch in every mode.')
+        form.addRow('Filter boundary', boundary)
+        form.labelForField(boundary).setToolTip(boundary.toolTip())
+        ellipse = fit['ellipse'] if fit else [*context['moon'], context['moon'][2], 0.]
+        axes = []
+        for i, (name, value) in enumerate(zip(('Ellipse X', 'Ellipse Y', 'Semiaxis A', 'Semiaxis B', 'Clockwise degrees'), ellipse)):
+            field = QDoubleSpinBox()
+            field.setDecimals(3)
+            field.setRange(.001 if i in (2, 3) else -100000., 100000.)
+            field.setValue(value)
+            detail = ('Horizontal center in pixels from the left edge.',
+                      'Vertical center in pixels from the top edge.',
+                      'Distance in pixels from the center to the edge along the rotated first axis.',
+                      'Distance in pixels from the center to the edge perpendicular to the first axis.',
+                      'Clockwise rotation of the first axis from horizontal, in degrees.')[i]
+            field.setToolTip(f'{detail} Choose Manual ellipse to edit.')
+            form.addRow(name, field)
+            form.labelForField(field).setToolTip(field.toolTip())
+            axes.append(field)
+
+        def update_boundary():
+            manual = boundary.currentData() == 'manual'
+            boxes['margin'].setEnabled(boundary.currentData() == 'circle')
+            for field in axes:
+                form.setRowVisible(field, manual)
+            dialog.adjustSize()
+
+        boundary.currentIndexChanged.connect(update_boundary)
+        update_boundary()
         protect_achf = QCheckBox('Protect prominences in ACHF (experimental)')
         protect_achf.setEnabled(bool(context.get('coverage') or 'coverage_bits' in context))
         protect_achf.setToolTip('Experimental. Exclude detected prominences and limb pixels from the ACHF detail filter. Requires native RGB and saved geometric coverage. Check the preview mask before exporting.')
@@ -698,11 +753,29 @@ class HDRPreview(QWidget):
         if not dialog.exec():
             self.filter_checkbox.setChecked(False)
             return
-        context['moon'] = tuple(boxes['moon_'+v].value() for v in ('x', 'y', 'r'))
-        context['sun'] = tuple(boxes['sun_'+v].value() for v in ('x', 'y', 'r'))
-        context['margin'] = boxes['margin'].value()
+        # Preserve subpixel precision when the user has left a displayed value alone.
+        for key, _, value in values:
+            box = boxes[key]
+            if value is not None and box.value() == round(value, box.decimals()):
+                continue
+            if key == 'margin':
+                context[key] = box.value()
+            else:
+                body, axis = key.split('_')
+                coords = list(context[body])
+                coords['xyr'.index(axis)] = box.value()
+                context[body] = tuple(coords)
+        if context['margin'] is None:
+            context['margin'] = 0.
+        context['boundary'] = boundary.currentData()
+        if context['boundary'] == 'manual':
+            context['boundary'] = 'ellipse'
+            context['ellipse'] = [field.value() for field in axes]
+        elif context['boundary'] == 'ellipse':
+            context['ellipse'] = ellipse
         context['protect_achf'] = protect_achf.isChecked()
         self.filter_context = context
+        self.unfiltered.setEnabled(True)
         self.refresh()
 
     def refresh(self):
@@ -778,6 +851,51 @@ class HDRPreview(QWidget):
         self.export_button.setEnabled(bool(self.images.get('corona')) and not self.export_tasks and not (self.filter_checkbox.isChecked() and self.filter_context is None))
         self.update_views()
 
+    def product_mode(self, path):
+        from .exchange import product_mode
+        if path.stem.endswith('_aesthetic_highlights'):
+            return product_mode(path, {})
+        if path.name in ('master.fits', 'master.tiff'):
+            from .crop_export import source_metadata
+            try:
+                meta, _ = source_metadata(path)
+                return product_mode(path, meta)
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+        return path.stem.rpartition('_')[2]
+
+    def choose_eip_export(self):
+        from .exchange import export_eip
+        path = self.paths.get('corona')
+        if not path or not self.images.get('corona') or self.export_tasks:
+            self.notice.setText('Load a linear CoronaHDR master and wait for exports to finish.')
+            return
+        mode = self.product_mode(path)
+        if mode not in ('aesthetic', 'scientific'):
+            self.notice.setText('Select a published CoronaHDR master or master.fits or master.tiff inside a retained job.')
+            return
+        folder = self.export_directory or path.parent
+        tag = 'highlights_EIP' if path.stem.endswith('_aesthetic_highlights') else 'EIP'
+        name, _ = QFileDialog.getSaveFileName(self, 'Export full linear master for EIP',
+            str(Path(folder)/f'{self.export_base}_{tag}_{mode}{path.suffix}'),
+            f'Linear master (*{path.suffix})', options=QFileDialog.Option.DontConfirmOverwrite)
+        if not name:
+            return
+        dest = Path(name)
+        stem = dest.stem if dest.suffix.lower() == path.suffix.lower() else dest.name
+        dest = dest.with_name(stem.removesuffix('_'+mode)+'_'+mode+path.suffix)
+        task = ExportTask(export_eip, path, dest, self.filter_options(), self.preview_identity)
+        self.export_tasks.add(task)
+        self.update_activity()
+        task.signals.done.connect(self.eip_export_finished)
+        QThreadPool.globalInstance().start(task)
+
+    def eip_export_finished(self, task, result, error):
+        self.export_tasks.discard(task)
+        self.update_activity()
+        self.notice.setText(f'EIP export failed: {error}' if error else
+                            f"Keep these files together: {result['image']} and {result['companion']}")
+
     def choose_crop_export(self):
         path = self.paths.get('corona')
         if not path or self.crop is None or self.export_tasks:
@@ -793,6 +911,9 @@ class HDRPreview(QWidget):
         if base.suffix.lower() in ('.fits', '.fit', '.fts', '.tif', '.tiff'):
             base = base.with_suffix('')
         extensions = ('.fits', '.tiff') if selected.startswith('FITS and TIFF') else ('.tiff',) if selected.startswith('TIFF') else ('.fits',)
+        mode = self.product_mode(path)
+        if mode in ('scientific', 'aesthetic') and not base.name.endswith('_'+mode):
+            base = base.with_name(base.name+'_'+mode)
         destinations = [Path(str(base)+extension) for extension in extensions]
         if any(dest.exists() or dest.is_symlink() for dest in destinations):
             self.notice.setText('A cropped output already exists; choose a different name.')
@@ -928,19 +1049,18 @@ class HDRPreview(QWidget):
         self.update_views()
 
     def set_zoom(self, value):
-        old = self.zoom
         self.zoom = value
         self.zoom_buttons[value].setChecked(True)
         self.labels['corona'].pan_enabled = value != 'fit'
         self.update_views()
-        if self.filter_checkbox.isChecked() and (old in (1., 2.)) != (value in (1., 2.)):
-            self.refresh()
 
     def update_views(self):
         if self.neutral_error:
             self.notice.setText(self.neutral_error)
+        elif self.unfiltered.isChecked():
+            self.notice.setText('Unfiltered preview. Nonlinear export includes enabled filters.')
         else:
-            self.notice.setText('At 100% and 200%, filters are hidden to show native detail. Nonlinear export includes enabled filters.' if self.filter_checkbox.isChecked() and self.zoom in (1., 2.) else 'Quick inspection only; for refined results use Eclipse Image Processor or Agentic Eclipse Library. Missing pixels are gray.')
+            self.notice.setText('Quick inspection only; for refined results use Eclipse Image Processor or Agentic Eclipse Library. Missing pixels are gray.')
         if not self.images:
             return
         image = next(iter(self.images.values()))

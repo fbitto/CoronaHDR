@@ -21,14 +21,14 @@ def test_prominence_overlay_is_preview_only_and_follows_crop(monkeypatch, tmp_pa
     mask = np.zeros((30, 40), bool)
     mask[9, 15] = True
 
-    def render(*args, diagnostics, native_detail):
-        assert native_detail
+    def render(*args, diagnostics, mask_only):
+        assert mask_only
         diagnostics.update(mask=mask, warnings=('Review the limb',))
         return image, mask.shape, None, None
 
     monkeypatch.setattr(module, 'render_preview', render)
     task = module.PreviewTask('corona', tmp_path/'master.fits', 0, None, widget.generations['corona'],
-                              filter_config={'protect_achf': True}, native_detail=True)
+                              filter_config={'protect_achf': True}, mask_only=True)
     task.signals.done.connect(widget.finished)
     task.run()
     assert widget.show_prominence_mask.isEnabled()
@@ -59,9 +59,14 @@ def test_filter_geometry_dialog_explains_every_control(monkeypatch, tmp_path):
     def inspect(dialog):
         form = dialog.layout()
         fields = dialog.findChildren(QDoubleSpinBox)
-        assert len(fields) == 7
+        assert len(fields) == 12
         assert all(field.toolTip() and form.labelForField(field).toolTip() for field in fields)
-        assert fields[-1].value() == 0
+        assert fields[6].value() == 0
+        assert all(field.isHidden() for field in fields[7:])
+        from PySide6.QtWidgets import QComboBox
+        boundary = dialog.findChild(QComboBox)
+        boundary.setCurrentIndex(boundary.findData("manual"))
+        assert all(not field.isHidden() for field in fields[7:])
         buttons = dialog.findChild(QDialogButtonBox)
         assert all(button.toolTip() for button in buttons.buttons())
         return QDialog.DialogCode.Rejected
@@ -223,7 +228,7 @@ def test_filter_controls_config_and_native_zoom():
     widget.outer_corona.setChecked(True)
     assert widget.filter_options()['outer_corona']
     widget.set_zoom(1.)
-    assert 'filters are hidden' in widget.notice.text()
+    assert widget.filter_options()["strength"] == .35
     widget.filter_checkbox.setChecked(False)
     assert widget.filter_options() is None
     widget.close()
@@ -305,7 +310,7 @@ def test_drag_pans_zoomed_preview_and_respects_edges(zoom):
     widget.close()
 
 
-def test_filters_hidden_at_100_and_200_but_present_at_50(monkeypatch, tmp_path):
+def test_filters_persist_across_all_zoom_levels(monkeypatch, tmp_path):
     import coronahdr.desktop_previews as module
     app = QApplication.instance() or QApplication([])
     widget = HDRPreview()
@@ -319,13 +324,24 @@ def test_filters_hidden_at_100_and_200_but_present_at_50(monkeypatch, tmp_path):
         def start(self, task):
             tasks.append(task)
     monkeypatch.setattr(module.QThreadPool, 'globalInstance', lambda: Pool())
-    widget.set_zoom(2.)
-    assert tasks[-1].filter_config is None and '100% and 200%' in widget.notice.text()
+    for zoom in ('fit', .5, 2., 1.):
+        count = len(tasks)
+        widget.set_zoom(zoom)
+        assert len(tasks) == count
+        widget.render('corona')
+        assert tasks[-1].filter_config == widget.filter_options()
+        assert not tasks[-1].mask_only
+        widget.tasks.clear()
+    filtered = tasks[-1]
+    assert filtered.filter_config is not None
     widget.tasks.clear()
-    widget.set_zoom(1.)
-    assert len(tasks) == 1
-    widget.set_zoom(.5)
-    assert tasks[-1].filter_config is not None
+    widget.unfiltered.setChecked(True)
+    assert tasks[-1].filter_config is None
+    assert tasks[-1].levels == filtered.levels
+    assert widget.filter_options() == filtered.filter_config
+    widget.tasks.clear()
+    widget.unfiltered.setChecked(False)
+    assert tasks[-1].filter_config == filtered.filter_config
     widget.tasks.clear()
     widget.close()
 

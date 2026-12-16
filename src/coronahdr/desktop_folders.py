@@ -76,7 +76,7 @@ class FolderDialog(QDialog):
         layout.addLayout(form)
         self.temporary = QLineEdit()
         self.temporary.setPlaceholderText('Choose a temporary files folder')
-        path_tooltip(self.temporary, 'Choose an existing folder outside the input and output folders. Allow space for prepared frames, masks, reports and intermediate files. Keep it available for inspection and resume.')
+        path_tooltip(self.temporary, 'Choose an existing folder outside the input and output folders. New jobs appear in the visible CoronaHDR Jobs subfolder. Allow space for prepared frames, masks, reports and intermediate files. Keep it available for inspection and resume.')
         self.destination = QLineEdit()
         self.destination.setPlaceholderText('Defaults to HDR_output beside the Lights folder')
         path_tooltip(self.destination, 'The selected final FITS and/or TIFF images, settings JSON and job log are saved here. Defaults to HDR_output beside Lights; existing files are never overwritten.')
@@ -99,18 +99,19 @@ class FolderDialog(QDialog):
             form.addRow(label, row)
         self.base_name = QLineEdit()
         self.base_name.setPlaceholderText('Optional — for example, Eclipse 2026')
-        self.base_name.setToolTip('Enter a filename prefix without a path or extension. For example, Eclipse can produce Eclipse_scientific.tiff. Leave blank to use CoronaHDR. Existing outputs are protected.')
+        self.base_name.setToolTip('Enter a prefix such as Eclipse to create Eclipse_aesthetic.fits with the defaults. Leave blank for CoronaHDR. Use a new name for each run.')
         form.addRow('Output file base name', self.base_name)
         self.output_format = ScrollSafeComboBox()
         self.output_format.addItem('FITS and TIFF', 'both')
         self.output_format.addItem('FITS only', 'fits')
         self.output_format.addItem('TIFF only', 'tiff')
+        self.output_format.setCurrentIndex(self.output_format.findData('fits'))
         for index, tip in enumerate((
                 'Save the linear HDR in both formats. This uses more output space than choosing one format.',
                 'Save a linear FITS master for astronomy software. No final TIFF is written.',
                 'Save a linear TIFF master for image editors. Use nonlinear export separately to save the preview stretch.')):
             self.output_format.setItemData(index, tip, Qt.ItemDataRole.ToolTipRole)
-        self.output_format.setToolTip('Choose which final image files to save in the output folder. Temporary processing may still create both formats.')
+        self.output_format.setToolTip('FITS only is the default. Choose TIFF for image editors or both for two identical linear masters. Temporary files can include both formats.')
         scroll_tooltips(self.output_format.view(), 'the final image format choices')
         form.addRow('Final image format', self.output_format)
         storage_note = QLabel('Temporary processing can require substantial disk space, potentially tens or hundreds of GB. Consider an external drive with enough free space.')
@@ -119,7 +120,7 @@ class FolderDialog(QDialog):
         self.lunar_margin = ScrollSafeSpinBox()
         self.lunar_margin.setRange(-4, 4)
         self.lunar_margin.setSuffix(' px')
-        self.lunar_margin.setToolTip('Adjust the lunar exclusion in native pixels. Zero follows the detected edge. Positive values hide more near the limb. Negative values retain more detail but may include bright edge artifacts.')
+        self.lunar_margin.setToolTip('0 px follows the fitted Moon. Try −1 or −2 px if a prominence has gaps. Check for bright rims at 100%. Positive values hide more of the edge.')
         self.lunar_margin.lineEdit().setToolTip(self.lunar_margin.toolTip())
         form.addRow('Lunar margin', self.lunar_margin)
         self.hdr_mode = ScrollSafeComboBox()
@@ -128,8 +129,8 @@ class FolderDialog(QDialog):
         self.hdr_mode.addItem('Both — scientific and aesthetic', 'both')
         self.hdr_mode.setToolTip('Choose Aesthetic for smooth exposure transitions or Scientific for stricter brightness consistency checks. Both saves two separate masters. Neither gives absolute radiance.')
         for index, tip in enumerate((
-                'Create a visual HDR with empirical matching and smooth exposure transitions; the result is not calibrated radiance.',
-                'Create a relative-linear HDR with strict radiometric rejection; incompatible exposures can be excluded.',
+                'Smooth transitions between exposures by matching their brightness and background. Choose this for visual processing.',
+                'Use shifts only and reject inconsistent brightness measurements. Disables rotation and prominence recovery.',
                 'Create separate scientific and aesthetic FITS/TIFF masters, reports and masks. This requires more time and temporary space.')):
             self.hdr_mode.setItemData(index, tip, Qt.ItemDataRole.ToolTipRole)
         scroll_tooltips(self.hdr_mode.view(), 'the HDR mode choices')
@@ -137,17 +138,56 @@ class FolderDialog(QDialog):
         self.alignment = ScrollSafeComboBox()
         self.alignment.addItem('Conservative — existing shift-only checks', 'conservative')
         self.alignment.addItem('AEL-style visual — rotation, experimental', 'ael_visual')
-        self.alignment.setToolTip('Conservative corrects shifts only. Try experimental AEL-style visual alignment for field rotation. It skips independent graph and lens distortion checks. In Both mode the scientific stack still uses shifts only.')
-        self.alignment.setItemData(0, 'Use existing conservative shift-only registration; field rotation is not corrected.', Qt.ItemDataRole.ToolTipRole)
-        self.alignment.setItemData(1, 'Use masked AEL-style ECC rotation for an aesthetic stack. This is experimental and is not qualified as scientific geometry. Frames can be excluded; inspect coronal detail and the lunar limb for unsupported gaps.', Qt.ItemDataRole.ToolTipRole)
+        self.alignment.setToolTip('AEL-style visual tests rotations up to ±1.5° after matching shifts. Conservative uses shifts only. Scientific output always uses conservative alignment, including the scientific part of Both.')
+        self.alignment.setItemData(0, 'Align horizontal and vertical shifts only. Use this for tracked sequences with negligible rotation.', Qt.ItemDataRole.ToolTipRole)
+        self.alignment.setItemData(1, 'Start with qualified translations and aesthetic recovery. Keep the translation whenever rotation fails verification or does not improve alignment.', Qt.ItemDataRole.ToolTipRole)
         scroll_tooltips(self.alignment.view(), 'the alignment choices')
         layout.addWidget(self.alignment)
+        self.rotation_passes = ScrollSafeComboBox()
+        for value, label in enumerate(('1 pass — FFT search', '2 passes — FFT and ECC refinement',
+                                       '3 passes — add provisional stack refinement'), 1):
+            self.rotation_passes.addItem(label, value)
+        for i, tip in enumerate((
+                'Fastest option. Search for rotation and shift using FFT correlation. Keep the original shift if the match does not improve.',
+                'Improve the initial shift and rotation by matching image contrast at two resolutions. Faster than three passes.',
+                'Default. Compare each frame with a median of other aligned frames. Accept a change only when it also improves the reference match.')):
+            self.rotation_passes.setItemData(i, tip, Qt.ItemDataRole.ToolTipRole)
+        self.rotation_passes.setCurrentIndex(self.rotation_passes.findData(3))
+        self.rotation_passes.setAccessibleName('Rotation passes')
+        self.rotation_passes.setToolTip('Three passes check rotation against other frames and the reference. Choose fewer passes for speed. If a check fails, the last verified alignment is kept.')
+        scroll_tooltips(self.rotation_passes.view(), 'the rotation pass choices')
+        self.rotation_passes.hide()
+        self.alignment.currentIndexChanged.connect(
+            lambda: self.rotation_passes.setVisible(self.alignment.currentData() == 'ael_visual'))
+        self.alignment.setCurrentIndex(self.alignment.findData('ael_visual'))
+        layout.addWidget(self.rotation_passes)
         layout.addWidget(heading('Hot pixels', 'Optionally detect persistent detector defects after measuring alignment.'))
         self.detect_hot_pixels = QCheckBox('Detect persistent hot pixels — exclude in scientific mode, selectively repair in aesthetic mode')
-        self.detect_hot_pixels.setToolTip('Find recurring isolated sensor outliers by exposure tier: at least three detections, 60% recurrence and 8 pixels of measured scene motion are required. Scientific excludes them; aesthetic repairs eligible samples. A new cache may require substantial space.')
+        self.detect_hot_pixels.setToolTip('Look for defects fixed on the sensor as the scene moves. Requires at least 3 detections, 60% recurrence within an exposure group and 8 px of motion. Scientific masks defects. Aesthetic repairs eligible samples.')
+        self.detect_hot_pixels.setChecked(True)
         layout.addWidget(self.detect_hot_pixels)
         layout.addWidget(heading('HDR build', 'Choose scientific, aesthetic or both outputs.'))
         layout.addWidget(self.hdr_mode)
+        self.highlight_recovery = QCheckBox('Prominence highlight recovery — extra aesthetic copy and mask')
+        self.highlight_recovery.setToolTip('Open the separate _aesthetic_highlights file to see the correction. Uses another exposure when reliable, otherwise estimates clipped red. Leaves gaps and the ordinary master unchanged.')
+        self.highlight_recovery.setChecked(True)
+        self._visual_choices = None
+
+        def update_mode():
+            enabled = self.hdr_mode.currentData() != 'scientific'
+            self.alignment.setEnabled(enabled)
+            self.highlight_recovery.setEnabled(enabled)
+            if not enabled:
+                self._visual_choices = self.alignment.currentIndex(), self.highlight_recovery.isChecked()
+                self.alignment.setCurrentIndex(self.alignment.findData('conservative'))
+                self.highlight_recovery.setChecked(False)
+            elif self._visual_choices is not None:
+                alignment, highlights = self._visual_choices
+                self.alignment.setCurrentIndex(alignment)
+                self.highlight_recovery.setChecked(highlights)
+                self._visual_choices = None
+        self.hdr_mode.currentIndexChanged.connect(update_mode)
+        layout.addWidget(self.highlight_recovery)
         layout.addWidget(heading('Optional intermediate exports', 'Save selected pre-HDR image stages and their masks in the temporary job folder.'))
         self.save_intermediates = {}
         stages = QHBoxLayout()
@@ -210,9 +250,10 @@ class FolderDialog(QDialog):
         self.temporary.setText(options['temporary'])
         self.destination.setText(options['destination'])
         self.base_name.setText(options['base_name'])
-        for control, key in ((self.hdr_mode, 'mode'), (self.alignment, 'alignment'), (self.output_format, 'output_format')):
+        for control, key in ((self.hdr_mode, 'mode'), (self.alignment, 'alignment'), (self.rotation_passes, 'rotation_passes'), (self.output_format, 'output_format')):
             control.setCurrentIndex(control.findData(options[key]))
         self.lunar_margin.setValue(options['lunar_margin'] if options['lunar_margin'] is not None else 0)
+        self.highlight_recovery.setChecked(options['highlight_recovery'])
         self.detect_hot_pixels.setChecked(options['detect_hot_pixels'])
         self.bias_fallback.setChecked(options['bias_fallback'])
         for name, box in self.save_intermediates.items():
@@ -288,8 +329,11 @@ class FolderDialog(QDialog):
             matches = [(path, job) for path, job in unfinished_jobs(self.temporary.text())
                        if job.get('folders') == selected and job.get('hdr_mode', 'aesthetic') == self.hdr_mode.currentData()
                        and job.get('alignment', 'conservative') == self.alignment.currentData()
+                       and (self.alignment.currentData() != 'ael_visual' or
+                            job.get('rotation_passes', 2) == self.rotation_passes.currentData())
                        and job.get('output_format', 'both') == self.output_format.currentData()
                        and job.get('detect_hot_pixels', False) == self.detect_hot_pixels.isChecked()
+                       and job.get('highlight_recovery', False) == self.highlight_recovery.isChecked()
                        and not job.get('prominence', False)
                        and job.get('lunar_margin_px') == self.lunar_margin.value()
                        and job.get('output_base_name', '') == self.base_name.text().strip()
@@ -311,7 +355,9 @@ class FolderDialog(QDialog):
                 save_intermediates=[name for name, checkbox in self.save_intermediates.items() if checkbox.isChecked()],
                 detect_hot_pixels=self.detect_hot_pixels.isChecked(), lunar_margin=self.lunar_margin.value(),
                 temporary=self.temporary.text(), destination=self.destination.text(), base_name=self.base_name.text(),
-                alignment=self.alignment.currentData(), output_format=self.output_format.currentData())
+                highlight_recovery=self.highlight_recovery.isChecked(),
+                alignment=self.alignment.currentData(), rotation_passes=self.rotation_passes.currentData(),
+                output_format=self.output_format.currentData())
             self.accept()
         except OutputNameConflict as error:
             name, accepted = ask_text(self, 'Output file already exists',

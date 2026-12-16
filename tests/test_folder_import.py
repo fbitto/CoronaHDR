@@ -62,16 +62,17 @@ def test_validated_bias_is_accepted_in_dark_slots_without_duplicate_subtraction(
         assert audit[role][0]['selected_role'] == role
 
 
-def test_discovery_excludes_work_and_links(case, tmp_path):
+@pytest.mark.parametrize("directory", [".coronahdr-jobs", "CoronaHDR Jobs"])
+def test_discovery_excludes_work_and_links(case, tmp_path, directory):
     folders, source, work = case
     (work/'generated.tiff').write_bytes(b'generated')
     (tmp_path/'linked').symlink_to(work, target_is_directory=True)
-    jobs = tmp_path/'.coronahdr-jobs'/'old-job'
+    jobs = tmp_path/directory/'old-job'
     jobs.mkdir(parents=True)
     (jobs/'generated.tiff').write_bytes(b'generated')
     assert work/'generated.tiff' not in discover(tmp_path, work)
     assert not any('linked' in str(path) for path in discover(tmp_path, work))
-    assert not any('.coronahdr-jobs' in path.parts for path in discover(tmp_path, work))
+    assert not any(directory in path.parts for path in discover(tmp_path, work))
     with pytest.raises(ValueError, match='outside the working directory'):
         discover(work, work)
 
@@ -309,12 +310,18 @@ def test_visual_folder_job_builds_separate_ael_geometry(case, monkeypatch):
     report = json.loads((source/'report.json').read_text())
     report.update(recipe=dict(reference=0, method='weighted', frames=[]), reference=0)
     (source/'report.json').write_text(json.dumps(report))
-    job = dict(folders=folders, profile_source=str(source), profile_review='original-review.json',
+    original = source/'geometry.json'
+    original.write_text(json.dumps(dict(matrices_yx={'0': [[1,0,0],[0,1,0],[0,0,1]]})))
+    report['inputs'][0]['path'] = 'a.NEF'
+    (source/'report.json').write_text(json.dumps(report))
+    job = dict(folders=folders, profile_source=str(source), profile_review=str(original),
                work=str(work), result=str(work/'result'), hdr_mode='aesthetic', alignment='ael_visual')
     path = work/'job.json'
     path.write_text(json.dumps(job))
     monkeypatch.setattr('coronahdr.folder_import.match_profile', lambda *args: ([0], {}))
-    def build(source_path, review_path, *, indices):
+    def build(source_path, review_path, *, indices, translations, settings):
+        assert settings.passes == 2
+        assert translations == json.loads(original.read_text())
         assert source_path == str(source)
         assert indices == [0]
         assert review_path.parent == work

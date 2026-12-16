@@ -76,7 +76,13 @@ QToolTip, QLabel#coronahdrTooltip { background: #151a21; color: #f5f7fa;
 def tooltip_paragraph(text):
     """Preserve plain text while permitting long paths to wrap at narrow widths."""
     text = re.sub(r'(\S{28})(?=\S)', lambda match: match.group(1)+'\u200b', text)
-    body = escape(text).replace('\n', '<br/>')
+    # Highlight the action in longer explanations without interpreting user paths as HTML.
+    lead, separator, rest = text.partition('. ')
+    if separator and len(lead) <= 95 and '\n' not in lead and len(text) > 90:
+        body = f'<b>{escape(lead)}.</b> {escape(rest)}'
+    else:
+        body = escape(text)
+    body = body.replace('\n', '<br/>')
     document = QTextDocument()
     document.setDefaultFont(QToolTip.font())
     document.setDocumentMargin(0)
@@ -161,6 +167,8 @@ class TooltipParagraphs(QObject):
         screen = QApplication.screenAt(event.globalPos()) or QApplication.primaryScreen()
         if screen is not None:
             area = screen.availableGeometry()
+            if point.y()+self.tip.height() > area.bottom()+1:
+                point.setY(event.globalPos().y()-self.tip.height()-12)
             point.setX(max(area.left(), min(point.x(), area.right()-self.tip.width()+1)))
             point.setY(max(area.top(), min(point.y(), area.bottom()-self.tip.height()+1)))
         self.tip.move(point)
@@ -218,7 +226,12 @@ def label_tooltips(widget):
     for label in widget.findChildren(QLabel):
         if not label.toolTip():
             buddy = label.buddy()
-            label.setToolTip((buddy.toolTip().split('\n', 1)[0] if buddy else '') or label.text())
+            text = label.text()
+            if text.startswith('<'):
+                doc = QTextDocument()
+                doc.setHtml(text)
+                text = doc.toPlainText()
+            label.setToolTip((buddy.toolTip().split('\n', 1)[0] if buddy else '') or text)
 
 
 def path_tooltip(edit, description):

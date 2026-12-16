@@ -6,7 +6,7 @@ from pathlib import Path
 
 from .raw import FOLDER_RAW_EXTENSIONS, RAW_EXTENSIONS
 from .performance import stage
-from .work_paths import work_exclusion_root
+from .work_paths import JOB_DIRECTORIES, work_exclusion_root
 
 ROLES = ('light', 'bias', 'dark', 'flat', 'dark_flat')
 
@@ -30,7 +30,7 @@ def related_folders(lights, work=None):
     work = Path(work).resolve() if work is not None else work_exclusion_root()
     for root, directories, _ in os.walk(lights.parent, followlinks=False):
         depth = len(Path(root).relative_to(lights.parent).parts)
-        directories[:] = sorted(d for d in directories if depth < 2 and d not in ('CoronaHDR_Work', '.coronahdr-jobs')
+        directories[:] = sorted(d for d in directories if depth < 2 and d not in ('CoronaHDR_Work', *JOB_DIRECTORIES)
             and not (Path(root)/d).is_symlink() and not (Path(root)/d).resolve().is_relative_to(work))
         for name in directories:
             path = Path(root)/name
@@ -43,12 +43,12 @@ def related_folders(lights, work=None):
 
 def discover(folder, work):
     folder, work = Path(folder).resolve(), Path(work).resolve()
-    if not folder.is_dir() or folder.is_relative_to(work):
+    if not folder.is_dir() or folder.is_relative_to(work) or any(part in JOB_DIRECTORIES for part in folder.parts):
         raise ValueError(f'Select an original image folder outside the working directory: {folder}')
     extensions = RAW_EXTENSIONS | {'.fits', '.fit', '.fts', '.tif', '.tiff'}
     files = []
     for root, directories, names in os.walk(folder, followlinks=False):
-        directories[:] = sorted(d for d in directories if d not in ('CoronaHDR_Work', '.coronahdr-jobs')
+        directories[:] = sorted(d for d in directories if d not in ('CoronaHDR_Work', *JOB_DIRECTORIES)
             and not (Path(root)/d).is_symlink() and not (Path(root)/d).resolve().is_relative_to(work))
         files.extend(Path(root)/name for name in sorted(names)
                      if Path(name).suffix.lower() in extensions and not (Path(root)/name).is_symlink())
@@ -133,6 +133,7 @@ def run_both_folders(job_path, job):
                      alignment='conservative' if mode == 'scientific' else requested_alignment,
                      output_base_name='', _shared_geometry=bool(results), _preview_main=(mode == 'aesthetic'))
         if mode == 'scientific':
+            child['highlight_recovery'] = False
             child.pop('ael_visual_review', None)
         elif requested_alignment == 'conservative' and report.get('output', {}).get('canvas') in ('union', 'intersection'):
             child['shared_crop'] = dict(indices=report['accepted_indices'], crop=report['output']['canvas'] == 'intersection')
@@ -150,6 +151,8 @@ def run_both_folders(job_path, job):
             shared_review = child['profile_review']
         elif child.get('ael_visual_review'):
             job['ael_visual_review'] = child['ael_visual_review']
+        if mode == 'aesthetic' and job.get('highlight_recovery'):
+            job['highlight_pixels'] = child.get('highlight_pixels', 0)
         job.update(profile_source=shared_source, profile_review=shared_review)
         job_path.write_text(json.dumps(job, indent=2)+'\n')
         report = json.loads((output/mode/'report.json').read_text())
@@ -158,7 +161,7 @@ def run_both_folders(job_path, job):
         warnings.extend(report.get('warnings', []))
     base = job.get('output_base_name') or 'CoronaHDR'
     for mode in ('scientific', 'aesthetic'):
-        results[mode]['named_masters'] = (list(final_output_names(mode, base, job.get('output_format', 'both')))
+        results[mode]['named_masters'] = (list(final_output_names(mode, base, job.get('output_format', 'both'), highlights=bool(job.get('highlight_pixels'))))
             if job.get('publication') == 'standalone_final_files_v1' else named_masters(output/mode, output, base, mode))
     summary = dict(folder_processing=dict(hdr_mode='both', output_base_name=base, alignment=requested_alignment,
                                           output_format=job.get('output_format', 'both')), results=results,
@@ -176,6 +179,8 @@ def run_folders(job_path):
     alignment = job.get('alignment', 'conservative')
     if alignment not in ('conservative', 'ael_visual') or (alignment == 'ael_visual' and mode == 'scientific'):
         raise ValueError('AEL-style visual alignment is available only for aesthetic output')
+    if job.get('highlight_recovery') and mode == 'scientific':
+        raise ValueError('Prominence highlight recovery requires aesthetic output')
     if mode == 'both':
         return run_both_folders(job_path, job)
     if mode not in ('aesthetic', 'scientific'):
@@ -211,7 +216,7 @@ def run_folders(job_path):
         warn(identity_warning)
     rejected = saved_report.get('rejected_frames', [])
     retryable = any(item.get('reason') != 'Reference-level radiometric disagreement' for item in rejected)
-    if retryable and reused_registration and alignment == 'conservative' and not job.get('_shared_geometry'):
+    if retryable and reused_registration and not job.get('ael_visual_review') and not job.get('_shared_geometry'):
         from .decisions import ask
         choice = ask(f'Saved registration excluded {len(rejected)} frames. Retry registration with larger shifts '
             'using the cached preparation? Quality checks remain enforced; a smaller shared field may be needed.',
@@ -268,27 +273,17 @@ def run_folders(job_path):
         if not job['folders'].get('dark_flat'):
             warn('No dark-flat correction. Flat thermal signal may remain after bias correction.')
     job['bias_folder_aliases'] = aliases
-    if alignment == 'ael_visual':
-        warn('AEL-style visual alignment is experimental; it does not include independent graph or lens-distortion validation and is not scientific geometry.')
-        if not job.get('ael_visual_review'):
-            from uuid import uuid4
-            from .ael_visual import write_review
-            review_path = job_path.parent/f'ael-visual-geometry-{uuid4().hex[:12]}.json'
-            with stage('visual registration and frame review'):
-                write_review(job['profile_source'], review_path, indices=indices)
-            job['ael_visual_review'] = str(review_path.resolve())
-        job['profile_review'] = job['ael_visual_review']
-        job_path.write_text(json.dumps(job, indent=2)+'\n')
-    review = json.loads(Path(job['profile_review']).read_text())
+    saved_visual = job.get('ael_visual_review') if alignment == 'ael_visual' else None
+    geometry = saved_visual or job['profile_review']
+    review = json.loads(Path(geometry).read_text())
     accepted = [i for i in indices if str(i) in review['matrices_yx']]
     overrides = [i for i in accepted if review.get('metrics', {}).get(str(i), {}).get('user_decision') == 'Include experimental frame']
     report = json.loads((Path(job['profile_source'])/'report.json').read_text())
     reference = report.get('reference', report['recipe'].get('reference'))
     if reference not in accepted:
         raise ValueError(f'The verified reference frame {reference} is absent from the lights folder')
-    recovery = {}
-    geometry = job['profile_review']
-    if alignment == 'conservative':
+    recovery = review.get('recovery', {}) if saved_visual else {}
+    if not saved_visual:
         from .decisions import select_qualified_frames
         if mode == 'aesthetic' and report.get('registration', {}).get('photometric_candidates'):
             from .aesthetic_pipeline import assess_candidates
@@ -317,6 +312,9 @@ def run_folders(job_path):
                 measurements=dict(correlation=metric.get('correlation'), matched_error=check.get('matched_error'),
                     matched_regional_error=check.get('matched_regional_error'),
                     median_error=median_error, regional_error=regional_error)))
+        if alignment == 'ael_visual':
+            for row in rows:
+                row['include_recovered'] = row['status'] == 'recoverable'
         accepted = select_qualified_frames(rows)
         if recovery:
             # Keep the original geometry immutable for scientific runs and resume.
@@ -327,15 +325,26 @@ def run_folders(job_path):
                 if record.get('qualified'):
                     review['matrices_yx'][str(i)] = record['matrix_yx']
                     review.setdefault('metrics', {})[str(i)] = report['registration']['photometric_candidates'][str(i)]
-            visual_review = job_path.parent/f'aesthetic-geometry-{uuid4().hex[:12]}.json'
-            visual_review.write_text(json.dumps(review, indent=2, allow_nan=False))
-            geometry = str(visual_review)
+            if alignment == 'conservative':
+                visual_review = job_path.parent/f'aesthetic-geometry-{uuid4().hex[:12]}.json'
+                visual_review.write_text(json.dumps(review, indent=2, allow_nan=False))
+                geometry = str(visual_review)
         by_exposure = {row['exposure_s'] for row in rows if row['exposure_s']}
         used = {row['exposure_s'] for row in rows if row['index'] in accepted}
         for exposure in sorted(by_exposure - used):
             warn(f'No selected frames at {exposure:g} s. This exposure bracket will be absent.')
         if len(accepted) < 2 and len(indices) > 1:
             raise ValueError('Select at least two qualified frames to build an HDR')
+        if alignment == 'ael_visual':
+            from uuid import uuid4
+            from .ael_visual import write_review
+            from .iterative_registration import RotationSettings
+            review_path = job_path.parent/f'ael-visual-geometry-{uuid4().hex[:12]}.json'
+            with stage('aesthetic rotation refinement'):
+                write_review(job['profile_source'], review_path, indices=accepted, translations=review,
+                             settings=RotationSettings(passes=job.get('rotation_passes', 2)))
+            geometry = job['ael_visual_review'] = str(review_path.resolve())
+            job_path.write_text(json.dumps(job, indent=2)+'\n')
     if job.get('detect_hot_pixels'):
         from .defects import build_profile
         warn('Automatic defect detection is conservative and requires sensor-fixed recurrence plus scene displacement. Selective repair is interpolated data, not thermal calibration.')
@@ -395,6 +404,17 @@ def run_folders(job_path):
     if recovery:
         result['aesthetic_recovery'] = recovery
         result['recovered_indices'] = [i for i in included if recovery.get(str(i), {}).get('qualified')]
+    if job.get('highlight_recovery'):
+        from .highlight_recovery import export_estimate
+        with stage('prominence highlight recovery'):
+            audit = export_estimate(job['result'], result, job.get('output_format', 'both'))
+        result['highlight_recovery'] = audit
+        job['highlight_pixels'] = audit['pixels']
+        if audit['pixels']:
+            warn(f"Separate prominence highlight copy estimates {audit['pixels']} pixels using clipped red readings. "
+                 'The mask marks affected pixels. The measured master is unchanged.')
+        else:
+            print('No eligible prominence seams. No extra copy or mask created.', flush=True)
     if job.get('_preview_main', True):
         preview_ready('corona', Path(job['result'])/'master.tiff')
     if set(accepted)-set(included):
@@ -439,7 +459,7 @@ def run_folders(job_path):
         base = job.get('output_base_name') or 'CoronaHDR'
         result['folder_processing']['output_base_name'] = base
         result['folder_processing']['output_format'] = job.get('output_format', 'both')
-        result['folder_processing']['named_masters'] = list(final_output_names(mode, base, job.get('output_format', 'both')))
+        result['folder_processing']['named_masters'] = list(final_output_names(mode, base, job.get('output_format', 'both'), highlights=bool(job.get('highlight_pixels'))))
     elif job.get('output_base_name'):
         from .desktop_jobs import named_masters
         result['folder_processing']['output_base_name'] = job['output_base_name']

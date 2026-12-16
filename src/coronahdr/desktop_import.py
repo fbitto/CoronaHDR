@@ -32,7 +32,7 @@ class ImportDialog(QDialog):
         layout.addWidget(heading('Acquisition recipe', 'Add input files and review their detector metadata and processing settings.'))
         files = QHBoxLayout()
         load = QPushButton('Load recipe…')
-        load.setToolTip('Load an acquisition JSON recipe. Relative image paths resolve against its directory.')
+        load.setToolTip('Open an acquisition recipe. Relative image paths start in the recipe folder. For a saved desktop run, use New stack → Load settings.')
         load.clicked.connect(self.load_recipe)
         files.addWidget(load)
         for role in ('light', 'bias', 'dark', 'flat', 'dark_flat'):

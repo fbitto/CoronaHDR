@@ -1,11 +1,14 @@
 """AEL's display layers, computed from observed linear corona samples."""
+import zlib
+
 import numpy as np
 
 from ._ael_filters.filterbank import make_filter
 from ._ael_filters.geometry import EclipseGeometry
+from .work_paths import job_records
 
 
-def filter_layers(image, coverage, moon, sun, margin, *, protected_achf=None):
+def filter_layers(image, coverage, moon, sun, margin, *, protected_achf=None, exclusion=None):
     """Calculate AEL layers without treating missing or lunar pixels as observations."""
     image = np.asarray(image, dtype=np.float32)
     if image.ndim == 2:
@@ -22,7 +25,8 @@ def filter_layers(image, coverage, moon, sun, margin, *, protected_achf=None):
     geometry = EclipseGeometry(shape=image.shape[:2], sun_xy=tuple(sun[:2]), sun_radius_px=sun[2],
                                moon_xy=tuple(moon[:2]), moon_radius_px=moon[2])
     lum = (image[..., 0] + 2*image[..., 1] + image[..., 2])/4
-    valid = np.isfinite(image).all(axis=-1) & (lum > 0) & (coverage >= .5) & ~geometry.moon_mask(margin)
+    valid = np.isfinite(image).all(axis=-1) & (lum > 0) & (coverage >= .5)
+    valid &= ~(geometry.moon_mask(margin) if exclusion is None else exclusion)
     if not valid.any():
         raise ValueError('No observed corona remains outside the lunar exclusion')
     layers = []
@@ -68,9 +72,20 @@ def lunar_blend_transition(context, shape, origin_yx=(0, 0)):
     height, width = shape
     y0, x0 = origin_yx
     mx, my, radius = context['moon']
-    distance = np.hypot(np.arange(height, dtype=np.float64)[:, None] + y0 - my,
-                        np.arange(width, dtype=np.float64)[None, :] + x0 - mx)
-    edge = radius + context['margin']
+    yy, xx = np.ogrid[y0:y0+height, x0:x0+width]
+    if context.get('boundary') == 'contour':
+        distance = context['distance'][y0:y0+height, x0:x0+width]
+        edge = 0.
+    elif context.get('boundary') == 'ellipse':
+        cx, cy, a, b, angle = context['ellipse']
+        c, s = np.cos(np.deg2rad(angle)), np.sin(np.deg2rad(angle))
+        u = (xx-cx)*c + (yy-cy)*s
+        v = (yy-cy)*c - (xx-cx)*s
+        distance = (np.hypot(u/a, v/b)-1)*min(a, b)
+        edge = 0.
+    else:
+        distance = np.hypot(yy-my, xx-mx)
+        edge = radius + context['margin']
     fade_width = max(8., .15*radius)
     t = np.clip((distance-edge)/fade_width, 0., 1.)
     return (t*t*(3.-2.*t)).astype(np.float32)
@@ -93,12 +108,13 @@ def job_filter_context(path, temporary=None, _seen=None):
     from .crop_export import source_metadata, validate_crop
     from .display_export import source_image
     # The settings file retains hash-bound filter data after job cleanup.
-    stem = path.stem
-    for suffix in ('_aesthetic', '_scientific'):
-        if not stem.endswith(suffix):
+    from .exchange import companion, MAX_SETTINGS
+    for settings in (companion(path), path.with_name(path.stem + '_settings.json')):
+        if settings is None:
             continue
-        settings = path.with_name(stem[:-len(suffix)] + '_settings.json')
         try:
+            if settings.stat().st_size > MAX_SETTINGS:
+                continue
             record = json.loads(settings.read_text()).get('filter_data', {}).get(path.name)
             if record:
                 with path.open('rb') as stream:
@@ -106,10 +122,10 @@ def job_filter_context(path, temporary=None, _seen=None):
                 if digest == record['sha256']:
                     stat = path.stat()
                     saved = record['context']
-                    return dict(coverage=None, count=1, coverage_bits=saved['coverage_bits'],
+                    return dict(coverage=None, count=1, limb=saved.get('limb'), coverage_bits=saved['coverage_bits'],
                                 coverage_shape=saved['coverage_shape'], moon=saved['moon'], sun=saved['sun'],
                                 margin=saved['margin'], source_identity=(stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns))
-        except (OSError, ValueError, KeyError, TypeError):
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
             pass
     try:
         metadata, _ = source_metadata(path)
@@ -141,7 +157,7 @@ def job_filter_context(path, temporary=None, _seen=None):
     if path.name in ('master.tiff', 'master.fits') and (path.parent/'report.json').is_file():
         candidates.append(path.parent)
     if temporary:
-        for job_file in (Path(temporary)/'.coronahdr-jobs').glob('*/job.json'):
+        for job_file in job_records(temporary):
             try:
                 job = json.loads(job_file.read_text())
                 expected = job.get('published_files', {}).get(path.name)
@@ -182,18 +198,21 @@ def job_filter_context(path, temporary=None, _seen=None):
                     matrix = np.eye(3)
                     matrix[:2, 2] = row['shift_dy_dx']
                     matrices[row['index']] = matrix
+            track = []
             for index in report['accepted_indices']:
                 disk = fitted_disk(report['inputs'][index]['metadata'])
                 if disk is None or index not in matrices or ref_disk is None:
                     margin = None
-                    break
+                    continue
                 x, y, radius = disk
                 transformed = apply_points(matrices[index], [[y, x]])[0]
-                margin = max(margin, np.hypot(transformed[0]-my, transformed[1]-mx) + radius-mr)
+                track.append([index, transformed[1]-origin_x, transformed[0]-origin_y, radius])
+                if margin is not None:
+                    margin = max(margin, np.hypot(transformed[0]-my, transformed[1]-mx) + radius-mr)
             moon = (mx-origin_x, my-origin_y, mr)
             stat = path.stat()
             return dict(source_identity=(stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns), coverage=str(coverage), count=len(report['accepted_indices']), moon=moon,
-                        sun=moon, margin=float(max(0., margin)) if margin is not None else None)
+                        track=track, sun=moon, margin=float(max(0., margin)) if margin is not None else None)
         except (OSError, ValueError, KeyError, TypeError, IndexError):
             continue
     raise ValueError('Matching job coverage and lunar measurements are unavailable. Keep the temporary job files to use corona filters.')
@@ -202,7 +221,7 @@ def job_filter_context(path, temporary=None, _seen=None):
 def preview_filter_context(path, temporary=None):
     """Use measured job geometry when available, otherwise estimate it for review."""
     try:
-        return job_filter_context(path, temporary)
+        context = job_filter_context(path, temporary)
     except (OSError, ValueError):
         from pathlib import Path
         from .display_export import source_image
@@ -213,11 +232,23 @@ def preview_filter_context(path, temporary=None):
             disc = find_disc(np.asarray(image[::step, ::step]))
         moon = (disc['xy'][0]*step, disc['xy'][1]*step, disc['r']*step)
         stat = path.stat()
-        return dict(source_identity=(stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns),
+        context = dict(source_identity=(stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns),
                     coverage=None, count=1, moon=moon, sun=moon, margin=None, approximate=True)
 
 
-def outer_contrast(image, coverage, context):
+    import cv2
+    from .exchange import gap_fit
+    from .display_export import source_image
+    with source_image(path) as image:
+        context['fit'] = gap_fit(image, context['moon'], with_contour=True)
+        if context['fit']:
+            outside = np.ones(image.shape[:2], np.uint8)
+            cv2.fillPoly(outside, [context['fit'].pop('contour')], 0)
+            context['distance'] = cv2.distanceTransform(outside, cv2.DIST_L2, 5)
+    return context
+
+
+def outer_contrast(image, coverage, context, exclusion=None):
     """Broad angular contrast at constant radius, with paired support on both sides."""
     import cv2
     from scipy.ndimage import map_coordinates
@@ -238,8 +269,11 @@ def outer_contrast(image, coverage, context):
         patch = np.asarray(image[start:end], dtype=np.float32)
         lum = patch if patch.ndim == 2 else (patch[..., 0]+2*patch[..., 1]+patch[..., 2])/4
         yy, xx = np.ogrid[start:end, :w]
-        good = (np.isfinite(lum) & (lum > 0) & (coverage[start:end] >= .5*context['count'])
-                & ((xx-mx)**2+(yy-my)**2 > (mr+context['margin'])**2))
+        good = np.isfinite(lum) & (lum > 0) & (coverage[start:end] >= .5*context['count'])
+        if exclusion is None:
+            good &= (xx-mx)**2+(yy-my)**2 > (mr+context['margin'])**2
+        else:
+            good &= ~exclusion[start:end]
         observed[start:end] = good
         np.log(lum, out=field[start:end], where=good)
 
@@ -288,20 +322,8 @@ def image_filter_layers(image, context, max_side=None, *, diagnostics=None, mask
     source = fits.open(context['coverage'], memmap=True) if context.get('coverage') else nullcontext(None)
     with source as hdus:
         if 'coverage_bits' in context:
-            import base64
-            import zlib
-            saved_height, saved_width = context['coverage_shape']
-            ox, oy = context.get('coverage_origin_xy', (0, 0))
-            if not (0 <= ox and 0 <= oy and height + oy <= saved_height and width + ox <= saved_width
-                    and saved_height * saved_width <= 250_000_000):
-                raise ValueError('Invalid saved coverage dimensions')
-            expected = (saved_height * saved_width + 7)//8
-            compressed = base64.b64decode(context['coverage_bits'], validate=True)
-            decoder = zlib.decompressobj()
-            packed = decoder.decompress(compressed, expected + 1)
-            if len(packed) != expected or not decoder.eof or decoder.unused_data:
-                raise ValueError('Saved coverage data does not match the image canvas')
-            coverage = np.unpackbits(np.frombuffer(packed, dtype='u1'), count=saved_height*saved_width).reshape(saved_height, saved_width)
+            from .exchange import unpack
+            coverage = unpack(context['coverage_bits'], context['coverage_shape']).view('u1')
         else:
             coverage = np.asarray(hdus[0].data) if hdus is not None else np.ones((height, width), dtype='u1')
         if 'coverage_origin_xy' in context:
@@ -309,6 +331,36 @@ def image_filter_layers(image, context, max_side=None, *, diagnostics=None, mask
             coverage = coverage[oy:oy+height, ox:ox+width]
         if coverage.shape != (height, width):
             raise ValueError('Coverage map does not match the image canvas')
+        swept = None
+        limb = context.get('limb') or {}
+        if context.get('coverage'):
+            from pathlib import Path
+            root = Path(context['coverage']).parent
+            if (root/'lunar.fits').is_file() and (root/'contributions.fits').is_file():
+                with fits.open(root/'lunar.fits') as lunar, fits.open(root/'contributions.fits') as counts:
+                    swept = (lunar[0].data > 0) & (counts[0].data > 0)
+        elif isinstance(limb, dict) and limb.get('version') == 1 and limb.get('swept_bits'):
+            from .exchange import unpack
+            try:
+                swept = unpack(limb['swept_bits'], context['coverage_shape'])
+                if int(swept.sum()) != limb.get('swept_pixels'):
+                    raise ValueError('Inconsistent moving-limb mask')
+            except (TypeError, ValueError, zlib.error):
+                raise ValueError('Invalid moving-limb mask. Re-export from the retained job.') from None
+        if swept is not None:
+            ox, oy = context.get('coverage_origin_xy', (0, 0))
+            swept = swept[oy:oy+height, ox:ox+width]
+            if diagnostics is not None:
+                diagnostics['mask'] = swept
+                diagnostics['warnings'] = (f'{int(swept.sum())} pixels visible during only part of the stack. Original stretch preserved.',)
+        if mask_only and not context.get('protect_achf'):
+            return
+        exclusion = np.empty((height, width), bool)
+        for start in range(0, height, 128):
+            band = exclusion[start:start+128]
+            band[:] = lunar_blend_transition(context, band.shape, (start, 0)) == 0
+        if swept is not None:
+            exclusion |= swept
         protected = None
         if context.get('protect_achf'):
             from ._ael_filters.zones import inner_zones
@@ -322,11 +374,12 @@ def image_filter_layers(image, context, max_side=None, *, diagnostics=None, mask
             rgb = np.asarray(image, dtype=np.float32)
             luminance = (rgb[..., 0] + 2*rgb[..., 1] + rgb[..., 2])/4
             observed = (np.isfinite(rgb).all(axis=-1) & (luminance > 0) & (coverage >= .5*context['count'])
-                        & ~native_geometry.moon_mask(context['margin']))
+                        & ~exclusion)
             zones = inner_zones(rgb, observed, native_geometry, return_clean=not mask_only)
             native_support = zones.support(observed)
             if diagnostics is not None:
-                diagnostics.update(mask=observed & ~native_support, warnings=tuple(zones.info['warnings']))
+                diagnostics.update(mask=(observed & ~native_support) | diagnostics.get('mask', False),
+                                   warnings=diagnostics.get('warnings', ()) + tuple(zones.info['warnings']))
             if mask_only:
                 return
             clean = zones.clean
@@ -350,19 +403,18 @@ def image_filter_layers(image, context, max_side=None, *, diagnostics=None, mask
         for disk in (context['moon'], context['sun']):
             geometry.append(((disk[0]+.5)*factor-.5, (disk[1]+.5)*factor-.5, disk[2]*factor))
         valid, layers = filter_layers(work, cov/context['count'], *geometry, context['margin']*factor,
-                                      protected_achf=protected)
+                                      protected_achf=protected, exclusion=exclusion if factor == 1 else
+                                      cv2.resize(exclusion.view('u1'), size, interpolation=cv2.INTER_NEAREST).view(bool))
         if factor < 1:
             valid = cv2.resize(valid.astype('u1'), (width, height), interpolation=cv2.INTER_NEAREST).astype(bool)
-            y, x = np.ogrid[:height, :width]
-            mx, my, radius = context['moon']
-            valid &= (coverage >= .5*context['count']) & ((x-mx)**2+(y-my)**2 > (radius+context['margin'])**2)
+            valid &= (coverage >= .5*context['count']) & ~exclusion
             layers = [(cv2.resize(np.nan_to_num(layer, nan=.5), (width, height), interpolation=cv2.INTER_LINEAR), mode, opacity)
                       for layer, mode, opacity in layers]
             if protected is not None:
                 layer, mode, opacity = layers[-1]
                 layer[~native_support] = np.nan
         if context.get('outer_corona'):
-            layers.append((outer_contrast(image, coverage, context), 'overlay', .45))
+            layers.append((outer_contrast(image, coverage, context, exclusion), 'overlay', .45))
         return valid, layers
 
 

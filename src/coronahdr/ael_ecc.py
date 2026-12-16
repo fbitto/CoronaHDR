@@ -17,7 +17,7 @@ def feature(image, valid=None):
 
 
 def register(reference, moving, reference_moon, moving_moon, *, is_reference=False,
-             reference_valid=None, moving_valid=None):
+             reference_valid=None, moving_valid=None, settings=None, initial_shift_yx=None):
     """Fit reference-to-input on half-resolution green, with held-out sectors."""
     cx, cy = reference_moon['xy']
     radius = reference_moon['r']
@@ -45,7 +45,11 @@ def register(reference, moving, reference_moon, moving_moon, *, is_reference=Fal
     else:
         a = feature(reference)[y0:y0+size, x0:x0+size].copy()
         b_full = feature(moving)
-    dx, dy = np.asarray(moving_moon['xy'])-np.asarray(reference_moon['xy'])
+    if initial_shift_yx is None:
+        dx, dy = np.asarray(moving_moon['xy'])-np.asarray(reference_moon['xy'])
+    else:
+        # The supplied native pose maps moving to reference. ECC samples the inverse.
+        dy, dx = -np.asarray(initial_shift_yx, dtype=float)/2
     initial = np.array([[1,0,dx],[0,1,dy]], np.float32)
     premapped = cv2.warpAffine(b_full, initial, (moving.shape[1], moving.shape[0]),
                                flags=cv2.INTER_LINEAR|cv2.WARP_INVERSE_MAP, borderMode=cv2.BORDER_CONSTANT)
@@ -59,34 +63,47 @@ def register(reference, moving, reference_moon, moving_moon, *, is_reference=Fal
         held &= common
         if min(train.sum(), held.sum()) < 256:
             raise ValueError('Insufficient valid AEL ECC coronal support')
-    w = np.eye(2,3,dtype=np.float32)
-    if is_reference:
-        quality = 1.
+    records = []
+    limit = settings.max_angle if settings else .5
+    if settings and not is_reference:
+        from .iterative_registration import solve
+        valid = support.astype(np.float32) if masked else np.ones_like(b)
+        w, quality, corr, records = solve(a, b, train, held, valid, settings)
     else:
-        try:
-            quality, w = cv2.findTransformECC(a,b,w,cv2.MOTION_EUCLIDEAN,
-                (cv2.TERM_CRITERIA_COUNT|cv2.TERM_CRITERIA_EPS,200,1e-7),train.astype(np.uint8)*255,3)
-        except cv2.error as error:
-            raise ValueError('AEL ECC did not converge: '+str(error).splitlines()[-1]) from error
-    aligned = cv2.warpAffine(b,w,(size,size),flags=cv2.INTER_LINEAR|cv2.WARP_INVERSE_MAP,
-                             borderMode=cv2.BORDER_CONSTANT)
-    if masked:
-        aligned_support = cv2.warpAffine(support.astype(np.float32),w,(size,size),
-            flags=cv2.INTER_LINEAR|cv2.WARP_INVERSE_MAP,borderMode=cv2.BORDER_CONSTANT) > .999
-        if np.mean(aligned_support[train]) < .995:
-            raise ValueError('AEL ECC fit moved outside valid training support')
-        held &= aligned_support
-        if held.sum() < 256:
-            raise ValueError('Insufficient held-out valid AEL ECC support')
-    corr = float(np.corrcoef(a[held], aligned[held])[0,1])
-    if not np.isfinite(corr):
-        raise ValueError('AEL ECC held-out correlation is undefined')
-    full = w.astype(float)
-    full[:,2] += np.array([x0,y0])-full[:,:2]@np.array([x0,y0])+np.array([dx,dy])
-    native = full.copy()
-    native[:,2] = 2*full[:,2]+.5-.5*full[:,:2].sum(axis=1)
+        w = np.eye(2,3,dtype=np.float32)
+        if is_reference:
+            quality = 1.
+        else:
+            try:
+                quality, w = cv2.findTransformECC(a,b,w,cv2.MOTION_EUCLIDEAN,
+                    (cv2.TERM_CRITERIA_COUNT|cv2.TERM_CRITERIA_EPS,200,1e-7),train.astype(np.uint8)*255,3)
+            except cv2.error as error:
+                raise ValueError('AEL ECC did not converge: '+str(error).splitlines()[-1]) from error
+        aligned = cv2.warpAffine(b,w,(size,size),flags=cv2.INTER_LINEAR|cv2.WARP_INVERSE_MAP,
+                                 borderMode=cv2.BORDER_CONSTANT)
+        if masked:
+            aligned_support = cv2.warpAffine(support.astype(np.float32),w,(size,size),
+                flags=cv2.INTER_LINEAR|cv2.WARP_INVERSE_MAP,borderMode=cv2.BORDER_CONSTANT) > .999
+            if np.mean(aligned_support[train]) < .995:
+                raise ValueError('AEL ECC fit moved outside valid training support')
+            held &= aligned_support
+            if held.sum() < 256:
+                raise ValueError('Insufficient held-out valid AEL ECC support')
+        corr = float(np.corrcoef(a[held], aligned[held])[0,1])
+        if not np.isfinite(corr):
+            raise ValueError('AEL ECC held-out correlation is undefined')
+    def native_matrix(matrix):
+        full = np.array(matrix, dtype=float, copy=True)
+        full[:,2] += np.array([x0,y0])-full[:,:2]@np.array([x0,y0])+np.array([dx,dy])
+        full[:,2] = 2*full[:,2]+.5-.5*full[:,:2].sum(axis=1)
+        return full
+
+    for row in records:
+        if 'crop_matrix_xy' in row:
+            row['native_roi_matrix_xy'] = native_matrix(row.pop('crop_matrix_xy')).tolist()
+    native = native_matrix(w)
     angle_deg = float(np.degrees(np.arctan2(w[1,0],w[0,0])))
-    return native, dict(ecc=float(quality), heldout_correlation=corr, angle_deg=angle_deg,
-        status='candidate' if corr < .65 or abs(angle_deg) > .5 else 'registered',
+    return native, dict(ecc=quality, passes=records, heldout_correlation=corr, angle_deg=angle_deg,
+        status='candidate' if corr < .65 or abs(angle_deg) > limit else 'registered',
         qualification=('AEL-style ECC with supplied validity masks; independent graph not applied' if masked else
                        'saved AEL workflow check; native input masks and independent graph not applied'))

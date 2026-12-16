@@ -506,7 +506,7 @@ def test_import_invalid_recipe_does_not_create_job(tmp_path, change):
     recipe.update(change)
     with pytest.raises(ValueError):
         create_recipe_job(recipe, tmp_path, tmp_path/'output')
-    assert not (tmp_path/'.coronahdr-jobs').exists()
+    assert not (tmp_path/'CoronaHDR Jobs').exists()
 
 
 def test_import_dialog_assigns_roles_without_inventing_state(app, tmp_path):
@@ -647,7 +647,7 @@ def test_invalid_temporary_location_creates_no_job(source, tmp_path):
     root, review = source
     with pytest.raises(ValueError, match='temporary files folder'):
         create_job(root, review, tmp_path/'output', [0, 1], 'weighted', temporary=tmp_path/'missing')
-    assert not (tmp_path/'.coronahdr-jobs').exists()
+    assert not (tmp_path/'CoronaHDR Jobs').exists()
 
 
 def test_folder_job_uses_selected_storage_without_astro_profile(tmp_path, monkeypatch):
@@ -1001,8 +1001,10 @@ def test_folder_job_accepts_both_and_validates_output_base_name(tmp_path, monkey
     assert job['hdr_mode'] == 'both'
     assert job['output_base_name'] == 'Eclipse 2026'
     _, visual_job = jobs.create_folder_job({'light': lights}, mode='both', alignment='ael_visual',
-                                           temporary=tmp_path, destination=tmp_path/'visual-product')
+                                           temporary=tmp_path, destination=tmp_path/'visual-product', rotation_passes=3)
     assert visual_job['alignment'] == 'ael_visual'
+    from coronahdr.job_settings import read_settings
+    assert read_settings(visual_job['settings_path'])[1]['rotation_passes'] == visual_job['rotation_passes'] == 3
 
 
 @pytest.mark.parametrize('mode', ['scientific', 'aesthetic', 'both'])
@@ -1188,7 +1190,7 @@ def test_folder_dialog_asks_for_new_name_when_output_exists(app, tmp_path, monke
         directory.mkdir()
     (lights/'image.CR3').write_bytes(b'fixture')
     monkeypatch.setattr('coronahdr.folder_import.discover', lambda *args: [lights/'image.CR3'])
-    existing = destination/'CoronaHDR_aesthetic.tiff'
+    existing = destination/'CoronaHDR_aesthetic.fits'
     existing.write_bytes(b'keep')
     prompts = []
     def choose_name(*args, **kwargs):
@@ -1201,6 +1203,9 @@ def test_folder_dialog_asks_for_new_name_when_output_exists(app, tmp_path, monke
     dialog.submit()
     assert prompts and 'different base name' in prompts[0]
     assert dialog.job['output_base_name'] == 'New name'
+    assert dialog.job['alignment'] == 'ael_visual' and dialog.job['rotation_passes'] == 3
+    assert dialog.job['highlight_recovery'] and dialog.job['detect_hot_pixels']
+    assert dialog.job['output_format'] == 'fits' and dialog.job['lunar_margin_px'] == 0
     assert existing.read_bytes() == b'keep'
     dialog.close()
 
@@ -1220,6 +1225,8 @@ def test_folder_bias_fallback_and_mode_controls(app):
     assert dialog.hdr_mode.currentData() == 'scientific'
     dialog.hdr_mode.setCurrentIndex(2)
     assert dialog.hdr_mode.currentData() == 'both'
+    assert dialog.output_format.currentData() == 'fits'
+    dialog.output_format.setCurrentIndex(0)
     assert dialog.output_format.currentData() == 'both'
     dialog.output_format.setCurrentIndex(1)
     assert dialog.output_format.currentData() == 'fits'
@@ -1475,9 +1482,9 @@ def test_desktop_labels_are_camera_neutral_and_controls_have_help(app, kind):
         assert widget.findChild(QSplitter).handle(1).toolTip()
         menu = widget.more_button.menu()
         assert menu.toolTipsVisible()
-        assert all(action.toolTip() and action.toolTip() != action.text() for action in menu.actions())
-        assert 'hidden' in widget.hdr_preview.zoom_buttons[1.].toolTip()
-        assert 'nonlinear' in widget.hdr_preview.zoom_buttons[2.].toolTip()
+        assert all(action.toolTip() and action.toolTip() != action.text() for action in menu.actions() if not action.isSeparator())
+        for zoom in (1., 2.):
+            assert 'enabled corona filters' in widget.hdr_preview.zoom_buttons[zoom].toolTip().lower()
         assert 'validity mask' in widget.hdr_preview.export_button.toolTip()
     if kind == 'folders':
         assert all(widget.hdr_mode.itemData(i, Qt.ItemDataRole.ToolTipRole) for i in range(widget.hdr_mode.count()))
@@ -1516,11 +1523,18 @@ def test_tooltip_paragraph_preserves_text_and_wraps_long_paths(app):
 def test_folder_alignment_choices_are_labeled_and_explain_their_limits(app):
     from coronahdr.desktop_folders import FolderDialog
     dialog = FolderDialog()
+    assert dialog.alignment.currentData() == 'ael_visual'
+    assert dialog.rotation_passes.currentData() == 3
+    assert not dialog.rotation_passes.isHidden()
+    dialog.alignment.setCurrentIndex(0)
     assert dialog.alignment.currentData() == 'conservative'
     assert 'shift-only' in dialog.alignment.currentText().lower()
     assert 'scientific' in dialog.alignment.toolTip().lower()
     dialog.alignment.setCurrentIndex(1)
     assert dialog.alignment.currentData() == 'ael_visual'
+    assert not dialog.rotation_passes.isHidden()
+    assert dialog.rotation_passes.currentData() == 3
+    assert [dialog.rotation_passes.itemData(i) for i in range(3)] == [1,2,3]
     assert 'experimental' in dialog.alignment.currentText().lower()
     dialog.close()
 
@@ -1531,9 +1545,10 @@ def test_about_window_shows_credits_and_project_links(app):
     window = CoronaWindow()
     window.show()
     app.processEvents()
-    assert [action.text() for action in window.more_button.menu().actions()] == [
-        'Resume / revise…', 'Clean up temporary data…', 'About CoronaHDR',
-        'Inspect lunar coverage', 'Inspect exposure seams…']
+    assert [None if a.isSeparator() else a.text() for a in window.more_button.menu().actions()] == [
+        'Resume or revise a stack…', None,
+        'Replay saved frame alignment…', 'Show lunar coverage of last stack', 'Inspect exposure seams…',
+        None, 'Clean up temporary data…', None, 'About CoronaHDR']
     window.about_button.click()
     app.processEvents()
     dialog = next(child for child in window.findChildren(QDialog) if child.windowTitle() == 'About CoronaHDR')
@@ -1824,6 +1839,11 @@ def test_folder_dialog_offers_matching_unfinished_work(app, monkeypatch, tmp_pat
     job['lunar_margin_px'] = 0
     path.write_text(json.dumps(job))
     dialog = module.FolderDialog()
+    # Match the saved shift-only job even when new visual defaults differ.
+    dialog.alignment.setCurrentIndex(dialog.alignment.findData('conservative'))
+    dialog.output_format.setCurrentIndex(dialog.output_format.findData('both'))
+    dialog.detect_hot_pixels.setChecked(False)
+    dialog.highlight_recovery.setChecked(False)
     dialog.folders['light'].setText(job['folders']['light'])
     dialog.temporary.setText(str(tmp_path))
     monkeypatch.setattr(module, 'ask_choice', lambda parent, title, message, choices: (choices[0], True))
@@ -2068,4 +2088,30 @@ def test_folder_dialog_stops_before_creating_job(app, tmp_path, role, name):
     dialog.submit()
     assert name in dialog.status.text() and 'Processing cannot start' in dialog.status.text()
     assert dialog.job is None and not (tmp_path/'HDR_output').exists()
+    dialog.close()
+
+
+def test_new_stack_visual_defaults_and_scientific_switch(app):
+    from coronahdr.desktop_folders import FolderDialog
+    dialog = FolderDialog()
+    assert dialog.hdr_mode.currentData() == 'aesthetic'
+    assert dialog.highlight_recovery.isChecked() and dialog.detect_hot_pixels.isChecked()
+    assert not dialog.bias_fallback.isChecked() and dialog.lunar_margin.value() == 0
+    assert not any(box.isChecked() for box in dialog.save_intermediates.values())
+    assert not any(field.text() for field in [*dialog.folders.values(), dialog.temporary,
+                                               dialog.destination, dialog.base_name])
+    dialog.hdr_mode.setCurrentIndex(dialog.hdr_mode.findData('scientific'))
+    assert not dialog.highlight_recovery.isEnabled()
+    assert not dialog.highlight_recovery.isChecked()
+    assert dialog.alignment.currentData() == 'conservative' and not dialog.alignment.isEnabled()
+    assert dialog.rotation_passes.isHidden()
+    dialog.hdr_mode.setCurrentIndex(dialog.hdr_mode.findData('both'))
+    assert dialog.alignment.currentData() == 'ael_visual' and dialog.alignment.isEnabled()
+    assert dialog.highlight_recovery.isChecked()
+    dialog.highlight_recovery.setChecked(False)
+    dialog.alignment.setCurrentIndex(0)
+    dialog.hdr_mode.setCurrentIndex(1)
+    dialog.hdr_mode.setCurrentIndex(0)
+    assert not dialog.highlight_recovery.isChecked()
+    assert dialog.alignment.currentData() == 'conservative'
     dialog.close()

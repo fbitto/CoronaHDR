@@ -41,11 +41,17 @@ def main():
     demonstration = commands.add_parser('demo', help='Create, process and validate a synthetic scene')
     demonstration.add_argument('--output', required=True, type=Path)
     demonstration.add_argument('--cfa', action='store_true', help='Include synthetic Bayer bias/dark/flat calibration and linear demosaicing')
+    exchange = commands.add_parser('export-eip', help='Copy a linear master and portable EIP metadata')
+    exchange.add_argument('source', type=Path)
+    exchange.add_argument('--output', type=Path, required=True)
     args = parser.parse_args(sys.argv[1:] or ['desktop'])
     try:
         if sys.version_info[:3] != (3, 14, 8):
             raise ValueError(f'CoronaHDR requires the installed Python 3.14.8; running {sys.version} at {sys.executable}')
-        if args.command == 'inspect':
+        if args.command == 'export-eip':
+            from .exchange import export_eip
+            result = export_eip(args.source, args.output)
+        elif args.command == 'inspect':
             overrides = json.loads(args.overrides.read_text()) if args.overrides else None
             frame = read_frame(args.path, overrides)
             masks = (dict(saturation_samples=int((frame.data >= level_map(frame, 'white_level')).sum()),
