@@ -172,3 +172,13 @@ def test_clipped_inner_corona_reduces_usable_score():
     assert ranked[1]['inner_fraction'] < .05
     assert ranked[1]['field_fraction'] > .85
     assert ranked[1]['quality']['usable'] < ranked[0]['quality']['usable']
+
+
+def test_cross_exposure_agreement_penalizes_lost_bracket():
+    from coronahdr.reference_choice import bracket_support
+    field=np.arange(256,dtype=float)
+    bad=field.copy()
+    bad[:210]=np.nan
+    scores=bracket_support([field,bad,field+10,field*3],[1,1,2,4])
+    assert scores==[100,0,100,100]
+    assert bracket_support([field,field],[1,1])==[None,None]

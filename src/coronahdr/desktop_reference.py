@@ -48,7 +48,7 @@ def pick_reference(parent, rows):
         box.addWidget(area, 1)
         info = QLabel()
         info.setWordWrap(True)
-        info.setToolTip('Relative scores out of 100. Detail 30%, usable corona 25%, exposure 20%, shared coverage 15%, limb fit 10%.')
+        info.setToolTip('75% image quality and 25% cross-exposure agreement when available. The weakest bracket gets extra weight. This estimate cannot guarantee inclusion.')
         info.setMinimumHeight(82)
         box.addWidget(info)
 
@@ -67,6 +67,7 @@ def pick_reference(parent, rows):
             info.setText(f"<b style='color:#ffc168'>{row['score']:.1f} / 100</b>   ·   {row['exposure']:.5g} s   ·   "
                 f"<span style='color:#86ddea'>Inner corona usable {row['inner_fraction']:.0%}</span><br>"+
                 '   '.join(f'{k.title()} {v:.0f}' for k,v in q.items())+
+                (f"<br>Bracket agreement {row['bracket_support']:.1f} / 100" if row.get('bracket_support') is not None else '')+
                 f"<br>Strongest: {max(q,key=q.get)}   ·   Weakest: {min(q,key=q.get)}")
         menu.currentIndexChanged.connect(refresh)
         zoom.valueChanged.connect(refresh)

@@ -155,7 +155,8 @@ def write_reports(path, elapsed):
     for label in (['aesthetic','scientific'] if mode=='both' else [mode]):
         report = json.loads(((root/label if mode=='both' else root)/'report.json').read_text())
         data['rows'].extend(records(report,source or report,label))
-        data['outputs'][label] = dict(coverage=report.get('coverage_summary'),warnings=report.get('warnings',[]))
+        data['outputs'][label] = dict(coverage=report.get('coverage_summary'),
+            limb=report.get('limb_coverage'),warnings=report.get('warnings',[]))
         data['ranking'] = data['ranking'] or report.get('reference_ranking',[])
     rows = data['rows']
     data['camera'] = data['camera'] or report.get('recipe',{}).get('camera_family')
@@ -177,6 +178,14 @@ def write_reports(path, elapsed):
         data['camera'] = str(camera_model)
 
     def web():
+        # Older thumbnail records used the same deterministic binning and stride.
+        processing = source.get('recipe',{}).get('processing',{})
+        roi = processing.get('registration_roi_xywh')
+        factor = processing.get('registration_bin')
+        if roi and factor:
+            for candidate in data['ranking']:
+                candidate.setdefault('step_px',factor*max(1,(max(roi[2:])//factor+479)//480))
+                candidate.setdefault('origin_xy',[v+(factor-1)/2 for v in roi[:2]])
         data['pairs'] = load_pairs(path.parent/'alignment',rows[0]['reference'])
         if not data['pairs'] and job.get('resumed_from'):
             data['pairs'] = load_pairs(Path(job['resumed_from']).parent/'alignment',rows[0]['reference'])

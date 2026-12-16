@@ -58,27 +58,34 @@ def protect_limb(frames, poses, decisions, reference):
         else:
             previous, gain, status = translation, decision['correlation_gain'], 'translation_fallback'
         old = initial if np.array_equal(previous, translation) else _support(frame, previous, origin, side)
-        alternatives[i] = (old.astype(np.int8)-current, previous, gain, status)
+        alternatives[i,0] = (old.astype(np.int8)-current, previous, gain, status)
+        if not np.array_equal(previous,translation):
+            # A stack refinement can follow an already rotated pose. Going back
+            # just one pass may still leave a hole absent from the original shift.
+            alternatives[i,1] = (initial.astype(np.int8)-current, translation,
+                                 gain+decision.get('correlation_gain',0.), 'translation_fallback')
 
     original = _holes(counts, band)
     missing = original & (baseline > 0)
     audit = dict(radius_fraction=[.8,1.2], new_enclosed_pixels=int(missing.sum()), rollbacks=[])
     while missing.any():
         best = None
-        for i, (delta, previous, gain, status) in alternatives.items():
+        for (i,depth), (delta, previous, gain, status) in alternatives.items():
             restored = missing & (delta > 0)
             if not restored.any():
                 continue
             trial = counts + delta
             if np.any(_holes(trial, band) & (counts > 0)):
                 continue
-            rank = (-int(restored.sum()), gain, i)
+            rank = (-int(restored.sum()), depth, gain, i)
             if best is None or rank < best[0]:
                 best = rank, previous, status, restored
         if best is None:
             break
-        (_, gain, i), previous, status, restored = best
-        counts += alternatives.pop(i)[0]
+        (_, depth, gain, i), previous, status, restored = best
+        counts += alternatives[i,depth][0]
+        alternatives.pop((i,0))
+        alternatives.pop((i,1),None)
         poses[i] = previous
         decision = decisions[str(i)]
         reason = 'Retained previous geometry to prevent an enclosed limb coverage gap'
@@ -90,6 +97,8 @@ def protect_limb(frames, poses, decisions, reference):
             decision['reason'] = reason
         audit['rollbacks'].append(dict(index=i, correlation_gain_forgone=gain,
             restored_pixels=int(restored.sum()), example_reference_yx=(np.argwhere(restored)[0]+origin).tolist()))
-        missing &= counts == 0
+        missing = _holes(counts,band) & (baseline > 0)
     audit['remaining_new_enclosed_pixels'] = int(missing.sum())
+    if missing.any():
+        audit['remaining_reference_yx'] = (np.argwhere(missing)[:64]+origin).tolist()
     return audit

@@ -41,6 +41,22 @@ def test_restores_only_smaller_gain_when_final_pair_loses_single_pixel():
     assert poses[1][1,2] == 1 and poses[2][1,2] == 0
 
 
+def test_stack_rollback_can_reach_original_translation():
+    pose = np.eye(3)
+    pose[1,2] = 2
+    decision = trial(.02)
+    decision['stack_pass'].update(previous_status='rotated',
+        previous_matrix_yx=[[1,0,0],[0,1,1],[0,0,1]])
+    decision['correlation_gain'] = .01
+    poses = {0:np.eye(3),1:pose}
+    result = protect_limb({0:frame(reference=True),1:frame(70)},poses,
+                          {'0':dict(status='reference'),'1':decision},0)
+    assert result['remaining_new_enclosed_pixels']==0
+    assert decision['status']=='translation_fallback'
+    assert not decision['stack_pass']['selected']
+    np.testing.assert_array_equal(poses[1],np.eye(3))
+
+
 @pytest.mark.parametrize('mask', ['saturation','low_signal','lunar','defective','soft_weight'])
 def test_unobserved_pixel_cannot_trigger_rollback(mask):
     moving = frame(70)

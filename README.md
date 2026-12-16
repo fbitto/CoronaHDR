@@ -139,11 +139,13 @@ The three **Save** options write intermediate float32 TIFFs and masks in tempora
 
 Leave **Choose from ranked reference frames after preparation** off to use the usual median-exposure frame. To compare candidates, enable it under **Alignment**, then click **Process folders**. The app pauses after preparing the images. The left menu starts with the highest score. Compare it with the automatic frame on the right, zoom and pan together, then click **Use left frame**. **Show all** expands the shortlist beyond five eligible frames.
 
-The score is a visual guide out of 100. It combines noise-adjusted detail (30 points), usable corona (25), exposure near the middle of the bracket (20), shared coverage (15) and lunar fit (10). The usable score considers both the inner band from 1.05 to 1.3 lunar radii and the wider field out to three radii. A bright outer corona can hide clipping near the limb. Check the inner coverage and the thumbnails before choosing.
+The score is a visual guide out of 100. When the Moon can be located across multiple exposure groups, 25% comes from agreement with other shutter times. The app samples masked coronal structure around the Moon and gives extra weight to the weakest match. This helps identify a candidate that could lose a bracket. The remaining 75% comes from image quality. With one shutter time or missing geometry, the app uses image quality alone.
+
+Image quality combines noise-adjusted detail (30%), usable corona (25%), exposure near the middle of the bracket (20%), shared coverage (15%) and lunar fit (10%). The usable score considers both the inner band from 1.05 to 1.3 lunar radii and the wider field out to three radii. A bright outer corona can hide clipping near the limb. Check the inner coverage and the thumbnails before choosing.
 
 Scores compare frames within this acquisition. The highest score cannot guarantee the most integrations or the sharpest final stack. **Resume** keeps your chosen reference. To try another, start a new stack with the same input and temporary folders, enable the picker and use a new output name. The app can reuse verified detector preparation while recalculating alignment, selection and cropping.
 
-For example, the highest-scoring candidate in the Nikon test was frame 24. It qualified 24 of 26 frames and lost the 1/2000 s bracket. Automatic frame 4 integrated all 26. Start with **Auto** and compare the included exposures before choosing an alternative master.
+For example, in the Nikon test, frame 24 ranked highest on image quality alone. It qualified 24 of 26 frames and lost the 1/2000 s bracket. Automatic frame 4 integrated all 26. Start with **Auto** and compare the included exposures before choosing an alternative master.
 
 ### Watch coronal alignment
 
@@ -191,6 +193,8 @@ The desktop writes two files beside the master. Both survive temporary job clean
 - **`Eclipse_alignment.csv`** contains one row per input per mode, including exclusions and rejections. Import it as UTF-8. Frame indices start at zero. Blank measurements are unavailable. A translation fallback has a measured shift and zero applied rotation.
 
 **Reading the numbers.** The FFT compares a pair. Initial X and Y include the entire path to the reference. Final `x_px` and `y_px` measure the displacement of the original image center in native pixels before cropping. Positive X goes right, positive Y goes down and positive `angle_deg` turns clockwise. The final `matrix_yx` maps source coordinates in [y, x, 1] order to the reference. The applied pass reflects any later rollback for limb coverage. Raw verification diagnostics retain their solver conventions.
+
+**Initial translation** and **Final alignment** compare the orange frame with the same cyan reference using the stored transforms. A fallback keeps the initial translation when rotation cannot be verified. For a limb gap the app can also restore a previous whole-frame pose, including the original translation, if it avoids creating another enclosed gap. Check **Coverage and processing warnings** for remaining gaps. Inspect small changes in the full-resolution master because these previews use reduced images.
 
 Review the filenames, warnings and embedded thumbnails before sharing a report. If saving a report fails, check the log and available space. The completed master remains available.
 

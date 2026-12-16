@@ -35,6 +35,10 @@ td,th{padding:9px;text-align:right;border-bottom:1px solid #31404b}th{position:s
 <section><div class="row"><h2>Frame history</h2><select id="metric" aria-label="Chart measurement"></select><select id="filter" aria-label="Filter frames"></select></div>
 <p>Click a point or row to inspect a frame. Original zero-based indices. +X right, +Y down, positive angles clockwise. Shifts at the source center before cropping.</p>
 <canvas id="plot" width="1100" height="215"></canvas><h2 id="focus"></h2><p id="comparison"></p>
+<p id="decision"></p>
+<div id="poses" hidden><div class="split"><div><b>Initial translation</b><canvas id="before" width="720" height="480"></canvas></div>
+<div><b>Final alignment</b><canvas id="after" width="720" height="480"></canvas></div></div>
+<p>Orange is the selected frame. Cyan is the fixed reference. Both views use masked thumbnails at the same scale. Small corrections may be invisible here.</p></div>
 <div id="stages"></div><details><summary>Measurements, verification and matrix</summary><pre id="audit"></pre></details>
 <div class="scroll"><table><thead><tr><th>Frame</th><th>Source</th><th>Seconds</th><th>Selection</th><th>Alignment</th><th>X px</th><th>Y px</th><th>Degrees</th><th>Match</th></tr></thead><tbody id="rows"></tbody></table></div></section>
 <details><summary>Coverage and processing warnings</summary><pre id="warnings"></pre></details>
@@ -57,6 +61,7 @@ function cards(){
  img.src='data:image/png;base64,'+r.thumbnail;img.alt=r.name;
  label.textContent='#'+(i+1)+' · '+r.score+(r.index===rows[0].reference?' · Selected':'')+(r.automatic?' · Auto':'')+(!r.eligible?' · Insufficient data':'');
  note.textContent=(Number.isFinite(r.inner_fraction)?'Inner usable '+Math.round(r.inner_fraction*100)+'% · ':'')+Object.entries(r.quality).map(([k,v])=>k+' '+Math.round(v)).join(' · ');
+ if(Number.isFinite(r.bracket_support))note.textContent+=' · Bracket agreement '+r.bracket_support;
  el.append(label,img,document.createElement('br'),r.name,note);$('cards').append(el);
  })}
 function surface(){
@@ -116,8 +121,40 @@ function graph(){
 }
 $('plot').onclick=e=>{let b=$('plot').getBoundingClientRect(),x=e.offsetX*1100/b.width,y=e.offsetY*215/b.height;
  let dist=p=>Math.hypot(x-p.x,y-p.y);let p=points.sort((a,b)=>dist(a)-dist(b))[0];if(p){select(p.r);$('rows').querySelector('.active')?.scrollIntoView({block:'nearest'})}};
+async function comparePoses(r){
+ $('poses').hidden=true;
+ if(!r?.matrix_yx||r.index===r.reference||!Number.isFinite(r.initial_x_px)||!Number.isFinite(r.initial_y_px))return;
+ const src=data.ranking.find(t=>t.index===r.index),ref=data.ranking.find(t=>t.index===r.reference);
+ if(!src?.step_px||!ref?.step_px)return;
+ const [moving,fixed]=await Promise.all([src,ref].map(async (item,i)=>{
+  const img=new Image();img.src='data:image/png;base64,'+item.thumbnail;await img.decode();
+  const layer=document.createElement('canvas');layer.width=img.width;layer.height=img.height;
+  const c=layer.getContext('2d');c.drawImage(img,0,0);
+  const pixels=c.getImageData(0,0,img.width,img.height);
+  for(let j=0;j<pixels.data.length;j+=4){pixels.data[j+(i?0:2)]=0;pixels.data[j+1]*=i ? .68 : .32}
+  c.putImageData(pixels,0,0);return layer
+ }));
+ if(selected!==r)return;
+ for(const [id,m] of [['before',[[1,0,r.initial_y_px],[0,1,r.initial_x_px]]],['after',r.matrix_yx]]){
+  const c=$(id).getContext('2d'),k=Math.min(720/fixed.width,480/fixed.height);
+  c.clearRect(0,0,720,480);c.save();c.translate((720-k*fixed.width)/2,(480-k*fixed.height)/2);
+  c.scale(k,k);c.drawImage(fixed,0,0);c.globalCompositeOperation='lighter';
+  c.translate(.5,.5);c.scale(1/ref.step_px,1/ref.step_px);c.translate(-ref.origin_xy[0],-ref.origin_xy[1]);
+  c.transform(m[1][1],m[0][1],m[1][0],m[0][0],m[1][2],m[0][2]);
+  c.translate(...src.origin_xy);c.scale(src.step_px,src.step_px);c.drawImage(moving,-.5,-.5);c.restore()
+ }
+ $('poses').hidden=false
+}
 function select(r,p){
  selected=r;graph();replay(p||data.pairs.find(q=>q.path[0]===r?.index));
+ comparePoses(r);
+ text('decision',r?.rotation==='translation_fallback'?
+  'Translation retained. This frame contributes to the master at its original shift with no rotation. '+
+  (r.rollback?'The rotation would have left pixels near the limb without a contribution.':
+   /support/i.test(r.reason)?'Too little usable corona was visible in both images to verify rotation.':
+   /verification/i.test(r.reason)?'The independent fit did not confirm the proposed rotation.':
+   'The proposed rotation did not show a reliable improvement.'):
+  r?.applied_pass?'Applied pass '+r.applied_pass+'.':'');
  text('focus',r?'Frame '+r.index+' · '+r.filename:'No matching frames');
  text('comparison',r?'Initial X/Y '+fmt(r.initial_x_px)+' / '+fmt(r.initial_y_px)+' → Final '+fmt(r.x_px)+' / '+fmt(r.y_px)+' px · '+fmt(r.angle_deg,4)+'° · '+(r.reason||r.status):'');
  $('stages').replaceChildren();

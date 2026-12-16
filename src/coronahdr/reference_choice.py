@@ -14,6 +14,36 @@ from .registration import valid_mask
 WEIGHTS = dict(detail=30, usable=25, exposure=20, overlap=15, limb=10)
 
 
+def bracket_support(samples, exposures):
+    """Estimate compatibility on a Moon-centered grid, giving each shutter time one vote."""
+    groups = {}
+    for i, t in enumerate(exposures):
+        groups.setdefault(t, []).append(i)
+    if len(groups) == 1:
+        return [None]*len(samples)
+    # One representative per bracket keeps the estimate inexpensive for bursts.
+    representatives = [max(group,key=lambda j: np.isfinite(samples[j]).sum()) for group in groups.values()]
+    results = []
+    for i, a in enumerate(samples):
+        scores = []
+        for j in representatives:
+            if exposures[i] == exposures[j]:
+                continue
+            b = samples[j]
+            mask = np.isfinite(a) & np.isfinite(b)
+            if mask.sum() < 64:
+                scores.append(0.)
+                continue
+            x, y = a[mask], b[mask]
+            x, y = x-x.mean(), y-y.mean()
+            norm = np.linalg.norm(x)*np.linalg.norm(y)
+            agreement = float(np.clip(x@y/norm,0,1)) if norm else 0.
+            shared = mask.sum()/min(np.isfinite(a).sum(),np.isfinite(b).sum())
+            scores.append(agreement*shared)
+        results.append(round(100*float(.5*np.mean(scores)+.5*min(scores)),1))
+    return results
+
+
 def png(image):
     ok, data = cv2.imencode('.png', image)
     if not ok:
@@ -24,7 +54,7 @@ def png(image):
 def rank_frames(images, inputs, recipe, factor):
     roi = recipe['processing'].get('registration_roi_xywh') or (0, 0)
     automatic = recipe['processing'].get('automatic_reference', recipe.get('reference'))
-    entries, footprints = [], []
+    entries, footprints, samples = [], [], []
     for i, frame in enumerate(images):
         if frame is None:
             continue
@@ -50,6 +80,19 @@ def rank_frames(images, inputs, recipe, factor):
         footprints.append((iy>=0)&(iy<h)&(ix>=0)&(ix<w)&good[iy.clip(0,h-1), ix.clip(0,w-1)])
         mask = binary_erosion(good & ring, iterations=4)
         signal = np.log(np.where(good, mono, 1)).astype(np.float32)
+        if disk:
+            # Compare the same annulus as the empirical match. Remove the smooth
+            # radial trend so a bright, featureless halo cannot dominate.
+            sy, sx = np.rint(y+8*radius*dy).astype(int), np.rint(x+8*radius*dx).astype(int)
+            inside = (sy>=0)&(sy<h)&(sx>=0)&(sx<w)
+            sy, sx = sy.clip(0,h-1), sx.clip(0,w-1)
+            radial = 8*np.hypot(dy,dx)
+            valid = inside & good[sy,sx] & (radial>1.5) & (radial<4)
+            sample = signal[sy,sx]
+            bins = (radial*10).astype(int)
+            means = np.bincount(bins[valid],sample[valid],minlength=60)/np.maximum(
+                np.bincount(bins[valid],minlength=60),1)
+            samples.append(np.where(valid,sample-means[bins],np.nan))
         fine = gaussian_filter(signal, 1)
         structure = np.abs(fine-gaussian_filter(signal, 2))[mask]
         noise = np.abs(signal-fine)[mask]
@@ -59,8 +102,10 @@ def rank_frames(images, inputs, recipe, factor):
         broad = float((good & ring).sum()/max(1,ring.sum()))
         near = float((good & inner).sum()/max(1,inner.sum()))
         usable = 2*near*broad/max(1e-12,near+broad)
+        stride = max(1,(max(w,h)+479)//480)
         entries.append(dict(index=i, name=Path(inputs[i]['path']).name,
-            automatic=i == automatic, thumbnail=png(thumbnail(frame, max(1,(max(w,h)+479)//480))),
+            automatic=i == automatic, thumbnail=png(thumbnail(frame,stride)),
+            step_px=factor*stride, origin_xy=[v+(factor-1)/2 for v in roi[:2]],
             detail=detail, usable=usable, inner_fraction=near, field_fraction=broad,
             exposure=float(metadata.get('exposure_s') or frame.scale),
             limb=metadata.get('lunar_mask_fit_median_residual_px'), eligible=bool(mask.sum()>=256)))
@@ -84,8 +129,12 @@ def rank_frames(images, inputs, recipe, factor):
                 scores[valid] = 100*values[valid]/(values[valid]+np.median(values[valid])+1e-8)
         for r, score in zip(entries, scores):
             r['quality'][key] = round(float(score), 1)
-    for r in entries:
-        r['score'] = round(sum(r['quality'][k]*v for k,v in WEIGHTS.items())/100, 1)
+    support = (bracket_support(samples,[r['exposure'] for r in entries])
+               if len(samples)==len(entries) else [None]*len(entries))
+    for r, match in zip(entries,support):
+        quality = sum(r['quality'][k]*v for k,v in WEIGHTS.items())/100
+        r['bracket_support'] = match
+        r['score'] = round(quality if match is None else .75*quality+.25*match,1)
     return sorted(entries, key=lambda r:(not r['eligible'], -r['score'], r['index']))
 
 

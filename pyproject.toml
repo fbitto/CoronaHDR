@@ -1,6 +1,6 @@
 [project]
 name = "coronahdr"
-version = "0.2.0"
+version = "0.3.0"
 description = "Linear radiometric HDR masters from total solar eclipse images"
 readme = "README.md"
 authors = [ { name = "Francisco Bitto" } ]
