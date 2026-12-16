@@ -143,6 +143,8 @@ The score is a visual guide out of 100. It combines noise-adjusted detail (30 po
 
 Scores compare frames within this acquisition. The highest score cannot guarantee the most integrations or the sharpest final stack. **Resume** keeps your chosen reference. To try another, start a new stack with the same input and temporary folders, enable the picker and use a new output name. The app can reuse verified detector preparation while recalculating alignment, selection and cropping.
 
+For example, the highest-scoring candidate in the Nikon test was frame 24. It qualified 24 of 26 frames and lost the 1/2000 s bracket. Automatic frame 4 integrated all 26. Start with **Auto** and compare the included exposures before choosing an alternative master.
+
 ### Watch coronal alignment
 
 Follow the highlighted step above the preview. Counts change as the app checks each frame. A recovered frame can also be rotated, so the two counts can overlap. **View master** returns to the finished image. **Alignment report** opens the saved replay.
@@ -348,7 +350,7 @@ For example, `lunar-region gaps 1200`, `other gaps 30` and `unresolved saturatio
 | `No closed lunar limb` · `Incomplete lunar limb` · `Unreliable lunar exclusion fit` | Inspect the named exposure for a clipped, faint or incomplete disk. Use a clean subset with a measurable limb or supply measured geometry in an explicit recipe. Changing the final margin cannot repair a failed fit. |
 | `Calibration … mismatch` · `Exactly one compatible dark` · `Insufficient positive corrected flat samples` | Check sensor dimensions, Bayer pattern, ISO, optical setup, dark exposure and temperature. Remove duplicates from the selected set. Check the flat signal and whether the offset was already subtracted. |
 | `Fewer than two reliably registered frames` · `Select at least two qualified frames` · missing reference | Restore the correct original reference and at least one overlapping qualified exposure. If the available set changed, start fresh. |
-| `Excessive empirical gain` · `no longer passes post-matching checks` | Review the indicated exposure and its metadata. Retry without the suspect non-reference frame. Avoid forcing incompatible brightness into the stack. |
+| `Excessive empirical gain` · `no longer passes post-matching checks` | If you picked a different reference, retry with the automatic frame first. Review the indicated exposure and its metadata before excluding a frame. |
 | `confirmed outliers exceed` · `Defect confirmation requires matching sensor` | Check the input grid and detector metadata. Inspect individual exposures. A comparison run with detection disabled can isolate the issue. |
 | `hashes do not match` · `No validated automatic profile` · missing cache | Reconnect the original drive and restore the correct originals, preparation and geometry as a set. If files changed or the cache was deleted, prepare a new job. |
 | `This job is still processing` · `No unfinished folder jobs found` | Check for a running worker. Choose the original temporary folder containing `CoronaHDR Jobs` or the older hidden `.coronahdr-jobs`. Selecting the final image folder will usually find nothing. |

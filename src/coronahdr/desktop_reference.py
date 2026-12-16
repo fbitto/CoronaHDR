@@ -15,7 +15,7 @@ def pick_reference(parent, rows):
     dialog.setWindowTitle('Choose a reference frame')
     dialog.resize(1010, 620)
     layout = QVBoxLayout(dialog)
-    layout.addWidget(QLabel('Choose the left frame as reference. The right side shows the automatic frame, or the runner-up when Auto ranks first.'))
+    layout.addWidget(QLabel('Use the left frame as reference. Scores estimate image quality. A higher score can still lose exposures during alignment.'))
     controls = QHBoxLayout()
     all_frames = QCheckBox(f'Show all {len(rows)} candidates')
     all_frames.setToolTip('Initially lists the five highest scores. The comparison also includes the automatic frame.')
@@ -83,7 +83,7 @@ def pick_reference(parent, rows):
             for rank,row in enumerate(rows):
                 if rank >= 5 and not all_frames.isChecked() and not (side and row['automatic']):
                     continue
-                tag = (' ★ Recommended' if rank == 0 else '')+(' · Auto' if row['automatic'] else '')
+                tag = (' ★ Highest score' if rank == 0 else '')+(' · Auto (recommended baseline)' if row['automatic'] else '')
                 menu.addItem(f"#{rank+1}   {row['name']}{tag}", rank)
                 if previous == rank or (previous is None and side and (row['automatic'] or (rank==1 and rows[0]['automatic']))):
                     menu.setCurrentIndex(menu.count()-1)
