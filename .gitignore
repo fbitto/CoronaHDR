@@ -36,4 +36,6 @@ cache/
 !/docs/images/coverage.png
 !/docs/images/seams.png
 !/docs/images/limb-seam.png
-/scripts/
+/scripts/*
+!/scripts/preview_limb_clipping.py
+!/scripts/audit_limb_patch.py
