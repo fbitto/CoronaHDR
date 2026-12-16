@@ -1,0 +1,148 @@
+"""Self-contained report. No external dependencies or network requests."""
+
+
+def render(data):
+    import json
+    payload = json.dumps(data, ensure_ascii=True, allow_nan=False, separators=(',',':')).replace('<', '\\u003c')
+    return PAGE.replace('/*DATA*/',payload)
+
+
+PAGE = r"""<!doctype html><html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:">
+<title>CoronaHDR · Alignment</title>
+<style>
+*{box-sizing:border-box}body{background:#101418;color:#eaf1f6;font:15px/1.55 system-ui;margin:auto;max-width:1280px;padding:3vw}
+h1,h2,p{margin:8px 0}h1{font-size:clamp(26px,4vw,48px);letter-spacing:-.04em}h2{font-size:20px}
+header,section,details{margin:16px 0;padding:20px;background:#1a2026;border:1px solid #303b44;border-radius:16px}
+header{background:radial-gradient(circle at 88% 50%,#11161b 0 50px,#ffda91 51px,#cb802d55 53px,transparent 130px),#19232c}
+header>*{max-width:75%}small,b,summary{color:#ffbd66}small{letter-spacing:.14em}p,pre{color:#b4c5d1}pre{white-space:pre-wrap;overflow-wrap:anywhere}
+button,select{background:#273440;color:#fff;border:1px solid #485b69;padding:8px;border-radius:8px;max-width:100%}
+button,select,tr,summary{cursor:pointer}button:hover,tr:hover,.active{background:#304657}input{accent-color:#ffc069;flex:1}
+.row{display:flex;align-items:center;gap:12px;flex-wrap:wrap}.split{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+canvas{width:100%;display:block;background:#10171e;border-radius:10px;touch-action:none}#surface{cursor:grab}#plot{cursor:crosshair}
+.scroll{overflow:auto;max-height:430px}table{border-collapse:collapse;width:100%;white-space:nowrap;font-variant-numeric:tabular-nums}
+td,th{padding:9px;text-align:right;border-bottom:1px solid #31404b}th{position:sticky;top:0;background:#202a33;color:#8fe0ef}
+#cards{display:flex;overflow:auto;gap:12px}article{min-width:215px;background:#121921;padding:12px;border-radius:10px}img{width:190px;height:128px;object-fit:contain}
+@media(max-width:720px){.split{display:block}canvas{margin:8px 0}header{background:#19232c}header>*{max-width:100%}}
+</style>
+<header><small>CORONAHDR　 /　 ALIGNMENT REPORT</small><h1 id="title"></h1><div id="overview"></div><p id="counts"></p><select aria-label="Master" id="mode"></select></header>
+<section><h2>Reference candidates</h2><p>Relative scores within this stack. Higher is better. The automatic choice uses median exposure.</p><div id="cards"></div></section>
+<section><div class="row"><h2>FFT explorer</h2><select id="pairs" aria-label="Registration pair"></select></div>
+<p id="shift"></p><div id="replay"><div class="split"><canvas id="surface" width="640" height="414"></canvas><canvas id="overlay" width="640" height="414"></canvas></div>
+<p>Drag the surface to rotate · Scroll to zoom · Orange moves toward cyan. This replay shows the pair shift before rotational refinement.</p>
+<div class="row"><button id="play">Play</button><input id="seek" aria-label="Shift applied" type="range" min="0" max="1000" value="1000"><output id="pct">100%</output><button id="reset">Reset view</button></div></div></section>
+<section><div class="row"><h2>Frame history</h2><select id="metric" aria-label="Chart measurement"></select><select id="filter" aria-label="Filter frames"></select></div>
+<p>Click a point or row to inspect a frame. Original zero-based indices. +X right, +Y down, positive angles clockwise. Shifts at the source center before cropping.</p>
+<canvas id="plot" width="1100" height="215"></canvas><h2 id="focus"></h2><p id="comparison"></p>
+<div id="stages"></div><details><summary>Measurements, verification and matrix</summary><pre id="audit"></pre></details>
+<div class="scroll"><table><thead><tr><th>Frame</th><th>Source</th><th>Seconds</th><th>Selection</th><th>Alignment</th><th>X px</th><th>Y px</th><th>Degrees</th><th>Match</th></tr></thead><tbody id="rows"></tbody></table></div></section>
+<details><summary>Coverage and processing warnings</summary><pre id="warnings"></pre></details>
+<script>
+'use strict';
+const data=/*DATA*/, $=id=>document.getElementById(id), text=(id,s)=>$(id).textContent=s,
+ fmt=(v,n=2)=>Number.isFinite(v)?v.toFixed(n):'—', pairxy=v=>fmt(v[1])+', '+fmt(v[0]),
+ options=(id,items)=>$(id).replaceChildren(...items.map(([v,label])=>new Option(label,v)));
+let rows=[],visible=[],current,selected,angle=-.65,zoom=1,images=[],timer,points=[];
+text('title',data.name);
+options('mode',Object.keys(data.outputs).map(m=>[m,m+' master']));
+options('metric',[['x_px','X · pixels'],['y_px','Y · pixels'],['angle_deg','Rotation · degrees'],['correlation','Correlation'],['matched_error','Matched error'],['verification_error_px','Verification · pixels'],['relative_residual','Relative residual']]);
+options('filter',['all','accepted','recovered','rotated','translation','translation_fallback','excluded','rejected'].map(x=>[x,x.replaceAll('_',' ')]));
+options('pairs',data.pairs.map((p,i)=>[i,p.path.join(' → ')]));
+function cards(){
+ $('cards').replaceChildren();
+ if(!data.ranking.length)text('cards','Ranking unavailable for this job.');
+ data.ranking.forEach((r,i)=>{
+ let el=document.createElement('article'),img=new Image(),label=document.createElement('b'),note=document.createElement('p');
+ img.src='data:image/png;base64,'+r.thumbnail;img.alt=r.name;
+ label.textContent='#'+(i+1)+' · '+r.score+(r.index===rows[0].reference?' · Selected':'')+(r.automatic?' · Auto':'')+(!r.eligible?' · Insufficient data':'');
+ note.textContent=(Number.isFinite(r.inner_fraction)?'Inner usable '+Math.round(r.inner_fraction*100)+'% · ':'')+Object.entries(r.quality).map(([k,v])=>k+' '+Math.round(v)).join(' · ');
+ el.append(label,img,document.createElement('br'),r.name,note);$('cards').append(el);
+ })}
+function surface(){
+ const c=$('surface').getContext('2d'),g=current.scores,n=g.length,m=(n-1)/2,a=Math.cos(angle),b=Math.sin(angle);
+ c.clearRect(0,0,640,414);
+ function pos(x,y,z){x=x/m-1;y=y/m-1;return [320+zoom*184*(a*x-b*y),232+zoom*(85*(b*x+a*y)-143*z)]}
+ let faces=[];
+ for(let j=0;j<n-1;j++)for(let i=0;i<n-1;i++){
+ let corners=[[i,j],[i+1,j],[i+1,j+1],[i,j+1]],h=corners.reduce((s,[x,y])=>s+g[y][x],0)/4;
+ faces.push({depth:b*i+a*j,h,p:corners.map(([x,y])=>pos(x,y,g[y][x]))})}
+ for(let f of faces.sort((u,v)=>u.depth-v.depth)){
+ c.beginPath();f.p.forEach(p=>c.lineTo(...p));c.closePath();c.fillStyle='hsl('+(205-166*f.h)+' 76% '+(34+22*f.h)+'%)';c.fill();c.strokeStyle='#0a162855';c.stroke()}
+ c.fillStyle='white';c.font='17px system-ui';c.beginPath();c.arc(...pos(m,m,g[m][m]),5,0,7);c.fill();
+ c.fillText('FFT peak   '+fmt(g[m][m],5),18,27);c.fillText('+X',...pos(n-1,m,0));c.fillText('+Y',...pos(m,n-1,0))
+}
+let drag;
+$('surface').onpointerdown=e=>{drag=e.clientX;$('surface').setPointerCapture(e.pointerId)};
+$('surface').onpointermove=e=>{if(drag!=null){angle+=(e.clientX-drag)/100;drag=e.clientX;surface()}};
+$('surface').onlostpointercapture=()=>drag=null;
+$('surface').onwheel=e=>{e.preventDefault();zoom=Math.min(3,Math.max(.5,zoom*Math.exp(-e.deltaY*.001)));surface()};
+$('reset').onclick=()=>{angle=-.65;zoom=1;surface()};
+function overlay(){
+ let t=+$('seek').value/1000;text('pct',Math.round(100*t)+'%');
+ if(!current||images.length!==2)return;
+ let c=$('overlay').getContext('2d'),[h,w]=current.shape,k=Math.min(640/w,414/h);
+ c.clearRect(0,0,640,414);c.save();c.translate((640-w*k)/2,(414-h*k)/2);c.scale(k,k);c.beginPath();c.rect(0,0,w,h);c.clip();
+ c.globalCompositeOperation='lighter';c.drawImage(images[1],0,0);
+ c.drawImage(images[0],current.refined[1]*t/current.step,current.refined[0]*t/current.step);c.restore()
+}
+function pause(){clearInterval(timer);timer=null;text('play','Play')}
+$('play').onclick=()=>{if(timer)return pause();text('play','Pause');if(+$('seek').value>=1000)$('seek').value=0;
+timer=setInterval(()=>{$('seek').value=+$('seek').value+8;overlay();if(+$('seek').value>=1000)pause()},20)};
+$('seek').oninput=()=>{pause();overlay()};
+async function replay(p){
+ pause();current=p;images=[];$('replay').hidden=!p;$('pairs').selectedIndex=data.pairs.indexOf(p);
+ if(!p){text('shift','No FFT pair recorded for this frame.');return}
+ surface();text('shift','X, Y in pixels   ·   Coarse '+pairxy(p.coarse)+'   ·   Refined '+pairxy(p.refined)+'   ·   Total '+pairxy(p.total));
+ $('overlay').getContext('2d').clearRect(0,0,640,414);
+ let loaded=await Promise.all(p.images.map(async(src,i)=>{
+ let img=new Image();img.src='data:image/png;base64,'+src;await img.decode();
+ let canvas=document.createElement('canvas');canvas.width=img.width;canvas.height=img.height;
+ let c=canvas.getContext('2d');c.drawImage(img,0,0);let v=c.getImageData(0,0,img.width,img.height);
+ for(let j=0;j<v.data.length;j+=4){v.data[j+1]*=i ? .84 : .16;v.data[j+(i?0:2)]=0}
+ c.putImageData(v,0,0);return canvas}));
+ if(p===current){images=loaded;overlay()}
+}
+function graph(){
+ const k=$('metric').value,c=$('plot').getContext('2d'),values=visible.map(r=>r[k]).filter(Number.isFinite);
+ c.clearRect(0,0,1100,215);points=[];c.fillStyle='#a5bccc';c.font='16px system-ui';
+ if(!values.length){c.fillText('No measurements available',24,90);return}
+ let lo=Math.min(...values),hi=Math.max(...values);
+ for(let i=0;i<4;i++){let y=25+i*51;c.fillText(fmt(hi-(hi-lo)*i/3,3),8,y+5);c.fillRect(100,y,970,.5)}
+ visible.forEach(r=>{if(!Number.isFinite(r[k]))return;
+ let x=110+950*r.index/Math.max(1,rows.length-1),y=25+153*(hi-r[k])/(hi-lo||1);
+ points.push({x,y,r});c.fillStyle=r===selected?'#ffbf68':'#70d9ee';c.beginPath();c.arc(x,y,r===selected?7:4,0,7);c.fill();
+ if(r===selected||r.index%Math.ceil(rows.length/12)===0)c.fillText(r.index,x-5,204)})
+}
+$('plot').onclick=e=>{let b=$('plot').getBoundingClientRect(),x=e.offsetX*1100/b.width,y=e.offsetY*215/b.height;
+ let dist=p=>Math.hypot(x-p.x,y-p.y);let p=points.sort((a,b)=>dist(a)-dist(b))[0];if(p){select(p.r);$('rows').querySelector('.active')?.scrollIntoView({block:'nearest'})}};
+function select(r,p){
+ selected=r;graph();replay(p||data.pairs.find(q=>q.path[0]===r?.index));
+ text('focus',r?'Frame '+r.index+' · '+r.filename:'No matching frames');
+ text('comparison',r?'Initial X/Y '+fmt(r.initial_x_px)+' / '+fmt(r.initial_y_px)+' → Final '+fmt(r.x_px)+' / '+fmt(r.y_px)+' px · '+fmt(r.angle_deg,4)+'° · '+(r.reason||r.status):'');
+ $('stages').replaceChildren();
+ for(const pass of r?.passes||[]){
+  const entry=document.createElement('p'),label=document.createElement('b');
+  label.textContent=['','1 · FFT','2 · ECC','3 · Stack'][pass.stage]+'   '+fmt(pass.clockwise_deg,4)+'°';
+  entry.append(label,'   ·   Correlation '+fmt(pass.before,5)+' → '+fmt(pass.after,5)+'   ·   '+(r.applied_pass===pass.stage?'Applied':pass.reason||'Not used in final pose'));
+  $('stages').append(entry)
+ }
+ text('audit',r?JSON.stringify(r,null,2):'');
+ Array.from($('rows').children).forEach((tr,i)=>tr.classList.toggle('active',visible[i]===r))
+}
+function table(){
+ let f=$('filter').value;visible=rows.filter(r=>f==='all'||r.status===f||r.rotation===f);$('rows').replaceChildren();
+ visible.forEach(r=>{let tr=$('rows').insertRow();tr.onclick=()=>select(r);
+ [r.index,r.filename,r.exposure_s,r.status,r.rotation,fmt(r.x_px),fmt(r.y_px),fmt(r.angle_deg,4),fmt(r.correlation,5)].forEach(v=>tr.insertCell().textContent=v??'—')});
+ select(visible.find(r=>data.pairs.some(p=>p.path[0]===r.index))||visible[0])
+}
+function update(){
+ let mode=$('mode').value;rows=data.rows.filter(r=>r.mode===mode);
+ let exp=rows.map(r=>r.exposure_s).filter(Number.isFinite);
+ text('overview',[data.camera,exp.length?Math.min(...exp)+' – '+Math.max(...exp)+' s':'','Reference '+rows[0].reference,data.seconds+' s processing'].filter(Boolean).join(' · '));
+ text('counts',rows.filter(r=>!['excluded','rejected'].includes(r.status)).length+'/'+rows.length+' integrated · '+['recovered','rotated','translation_fallback','excluded','rejected'].map(s=>rows.filter(r=>r.status===s||r.rotation===s).length+' '+s.replaceAll('_',' ')).join(' · '));
+ text('warnings',JSON.stringify(data.outputs[mode],null,2));cards();table()
+}
+$('pairs').onchange=()=>{let p=data.pairs[+$('pairs').value];if($('filter').value!=='all'){$('filter').value='all';table()}select(rows.find(r=>r.index===p.path[0]),p)};
+$('mode').onchange=update;$('filter').onchange=table;$('metric').onchange=graph;update()
+</script></html>"""

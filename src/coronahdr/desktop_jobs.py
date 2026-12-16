@@ -166,7 +166,8 @@ def validate_folder_targets(destination, mode, base, *, standalone=False, output
     if standalone:
         names = (*final_output_names(mode, base, output_format, highlights), final_log_name(base, mode))
         if check_settings:
-            names += (f'{output_base_name(base or "CoronaHDR")}_settings.json',)
+            names += tuple(f'{output_base_name(base or "CoronaHDR")}_{suffix}'
+                           for suffix in ('settings.json','alignment.csv','alignment.html'))
         for name in names:
             target = destination/name
             if target.exists() or target.is_symlink():
@@ -198,7 +199,7 @@ def validate_raw_folders(folders):
                              'Choose a folder containing only original RAW images and no subfolders.')
 
 
-def create_folder_job(folders, *, mode='aesthetic', bias_fallback=False, save_intermediates=(), detect_hot_pixels=False, lunar_margin=0, temporary=None, destination=None, base_name='', alignment='conservative', output_format='both', rotation_passes=2, highlight_recovery=False):
+def create_folder_job(folders, *, mode='aesthetic', bias_fallback=False, save_intermediates=(), detect_hot_pixels=False, lunar_margin=0, temporary=None, destination=None, base_name='', alignment='conservative', output_format='both', rotation_passes=2, highlight_recovery=False, pick_reference=False):
     from .lunar import validate_margin
     from .work_paths import default_work_directory, work_exclusion_root
     validate_margin(lunar_margin)
@@ -243,12 +244,21 @@ def create_folder_job(folders, *, mode='aesthetic', bias_fallback=False, save_in
     root, result = job_directories(destination, temporary if temporary is not None else default_work_directory(artifacts),
                                    results_in_temporary=True)
     job = dict(created_at=datetime.now(timezone.utc).isoformat(), folders={role: str(Path(folder).resolve()) for role, folder in folders.items() if folder},
-               profile_source=None, profile_review=None, camera_family=family,
+               profile_source=None, profile_review=None, camera_family=family, pick_reference=pick_reference,
                work=str(root), destination=str(destination), result=str(result),
                status='ready', kind='folders', hdr_mode=mode, bias_fallback=bias_fallback,
                save_intermediates=list(dict.fromkeys(save_intermediates)), detect_hot_pixels=detect_hot_pixels,
                lunar_margin_px=lunar_margin, output_base_name=base_name, alignment=alignment, rotation_passes=rotation_passes, highlight_recovery=highlight_recovery,
                publication='standalone_final_files_v1', output_format=output_format)
+    if pick_reference:
+        # Only reuse a detector checkpoint. Geometry, crops and selections belong to the old reference.
+        for saved_path, saved in unfinished_jobs(root.parent.parent, include_completed=True):
+            if saved.get('folders') != job['folders'] or saved.get('status') != 'completed' or saved.get('reference_cache'):
+                continue
+            cache = saved_path.parent/'acquisition'/'prepared'/'preparation'
+            if (cache/'report.json').is_file():
+                job['reference_cache'] = str(cache)
+                break
     path = root/'job.json'
     settings_path = destination/f'{base_name or "CoronaHDR"}_settings.json'
     settings = dict(format='coronahdr-folder-settings', version=1, folders=job['folders'], settings=dict(
@@ -662,6 +672,9 @@ def main():
     if os.name == 'nt':
         from threading import Thread
         Thread(target=_watch_cancel, args=(path.with_suffix('.cancel'),), daemon=True).start()
+    import time
+    started = time.monotonic()
+    os.environ['CORONAHDR_ALIGNMENT_DIR'] = str(path.parent/'alignment')
     set_job_status(path, 'running')
     try:
         from .folder_import import progress_stage
@@ -678,6 +691,11 @@ def main():
         progress_stage('publish')
         with stage('publication'):
             publish_job(path)
+        try:
+            from .alignment_report import write_reports
+            write_reports(path, time.monotonic()-started)
+        except Exception as error:
+            print(f'WARNING: Master saved. Alignment report unavailable: {error}', flush=True)
     except BaseException as error:
         if json.loads(path.read_text())['status'] != 'completed':
             status = 'cancelled' if isinstance(error, KeyboardInterrupt) else 'failed'

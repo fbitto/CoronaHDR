@@ -15,7 +15,7 @@ from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, QRunnable, QT
 from PySide6.QtGui import QPixmap, QDesktopServices, QFontDatabase, QImage, QTextCursor
 from PySide6.QtWidgets import (QAbstractButton, QApplication, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QGridLayout, QHBoxLayout,
     QLabel, QLineEdit, QMainWindow, QPlainTextEdit, QProgressBar, QPushButton,
-    QSizePolicy, QScrollArea, QSplitter, QTableWidget, QTableWidgetItem, QTextBrowser, QMenu, QVBoxLayout, QWidget)
+    QSizePolicy, QScrollArea, QSplitter, QStyle, QTableWidget, QTableWidgetItem, QTextBrowser, QMenu, QVBoxLayout, QWidget)
 
 from .desktop_paths import ask_choice, ask_text, choose_directory, choose_output_folder
 from .desktop_jobs import create_job, set_job_status, is_published
@@ -477,6 +477,29 @@ class CoronaWindow(QMainWindow):
         self.alignment_toggle.setCheckable(True)
         self.alignment_toggle.toggled.connect(self.switch_alignment)
         self.alignment_toggle.hide()
+        self.timeline = QLabel()
+        self.timeline.setWordWrap(True)
+        self.timeline.setStyleSheet('background:#161c22; padding:9px; border-radius:6px;')
+        self.timeline.hide()
+        self.timeline.setToolTip('Current processing step and frame decisions. Recovery and rotation counts can overlap.')
+        self.frame_counts = {}
+        self.rotation_states = {}
+        self.report_path = None
+        right.addWidget(self.timeline)
+        shortcuts = QHBoxLayout()
+        self.report_button = QPushButton('Alignment report')
+        self.report_button.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_FileDialogDetailedView))
+        self.open_button.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_DirOpenIcon))
+        self.report_button.setToolTip('Open the saved offline FFT explorer and frame report in your browser.')
+        self.report_button.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.report_path))))
+        self.master_button = QPushButton('View master')
+        self.master_button.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_FileDialogContentsView))
+        self.master_button.setToolTip('Return to the finished master and its preview controls.')
+        self.master_button.clicked.connect(self.return_to_master)
+        for button in (self.master_button, self.report_button):
+            shortcuts.addWidget(button)
+            button.hide()
+        right.addLayout(shortcuts)
         right.addWidget(self.alignment_toggle)
         right.addWidget(self.alignment_view, 2)
         right.addWidget(self.hdr_preview, 2)
@@ -670,6 +693,11 @@ class CoronaWindow(QMainWindow):
         self.alignment_toggle.setChecked(False)
         self.hdr_preview.set_path('corona', path)
 
+    def return_to_master(self):
+        self.hdr_preview.export_directory = self.finished_master.parent
+        self.hdr_preview.export_base = self.job.get('output_base_name') or 'CoronaHDR'
+        self.show_preview(self.finished_master)
+
     def open_hdr_image(self):
         name, _ = QFileDialog.getOpenFileName(self, 'Open HDR image', '',
             'FITS and TIFF images (*.fits *.fit *.fts *.tif *.tiff)')
@@ -843,6 +871,12 @@ class CoronaWindow(QMainWindow):
         self.alignment_toggle.setChecked(False)
         self.alignment_toggle.hide()
         self.alignment_view.clear()
+        self.frame_counts.clear()
+        self.rotation_states.clear()
+        self.report_path = None
+        self.master_button.hide()
+        self.report_button.hide()
+        self.update_timeline('Prepare')
         self.status.setToolTip('Current processing stage or most recent error. Open the log for details.')
         self.started_at = time.monotonic()
         self.mask_action.setEnabled(False)
@@ -929,7 +963,20 @@ class CoronaWindow(QMainWindow):
             widest = f'{digit * len(str(total))} / {total} {label}'
             self.progress.setMinimumWidth(metrics.horizontalAdvance(widest) + 2 * metrics.height())
 
+    def update_timeline(self, phase=None):
+        if phase:
+            self.phase = phase
+        steps = ['Prepare','Register','Refine','Integrate','Export','Complete']
+        if (getattr(self,'job',None) or {}).get('alignment') != 'ael_visual':
+            steps.remove('Refine')
+        labels = [f'<b style="color:#ffbc5d">{s}</b>' if s == getattr(self,'phase','') else s for s in steps]
+        counts = ' &nbsp; · &nbsp; '.join(f'{v} {escape(k)}' for k,v in self.frame_counts.items())
+        self.timeline.setText(' &nbsp; › &nbsp; '.join(labels) + (f'<br><span style="color:#87dbed">{counts}</span>' if counts else ''))
+        self.timeline.show()
+
     def set_stage(self, key):
+        if key == 'publish':
+            self.update_timeline('Export')
         for index, (stage_key, _) in enumerate(self.stage_names):
             if stage_key == key:
                 self.current_stage = index
@@ -959,6 +1006,35 @@ class CoronaWindow(QMainWindow):
             lines.append(self.buffer)
             self.buffer = ''
         for line in lines:
+            if line.startswith('CORONAHDR_COUNTS '):
+                self.frame_counts = json.loads(line.removeprefix('CORONAHDR_COUNTS '))
+                self.update_timeline()
+                continue
+            if line == 'CORONAHDR_REFERENCE':
+                from .desktop_reference import pick_reference
+                self.show_activity('Choose a reference frame…')
+                try:
+                    candidates = json.loads((self.job_path.parent/'alignment'/'candidates.json').read_text())
+                    choice = pick_reference(self, candidates)
+                except (OSError,ValueError,KeyError) as error:
+                    self.add_warning(str(error))
+                    choice = None
+                self.process.write((json.dumps(choice)+'\n').encode())
+                continue
+            if line.startswith('CORONAHDR_REPORT '):
+                filename = line.removeprefix('CORONAHDR_REPORT ').strip()
+                if Path(filename).name == filename and filename.endswith('_alignment.html'):
+                    self.report_path = Path(self.job['destination'])/filename
+                continue
+            if line.startswith('CORONAHDR_PHASE '):
+                self.update_timeline(line.split()[-1])
+                continue
+            state = re.match(r'Frame (\d+): (rotated|translation_fallback)|Stack pass (\d+): (accepted)',line)
+            if state:
+                self.rotation_states[state[1] or state[3]] = state[2] or 'rotated'
+                self.frame_counts.update(rotated=list(self.rotation_states.values()).count('rotated'))
+                self.frame_counts['translation only'] = list(self.rotation_states.values()).count('translation_fallback')
+                self.update_timeline()
             if line.startswith('CORONAHDR_ALIGNMENT '):
                 name = line.removeprefix('CORONAHDR_ALIGNMENT ').strip()
                 if Path(name).name == name:
@@ -981,7 +1057,14 @@ class CoronaWindow(QMainWindow):
             if line.startswith('CORONAHDR_SELECTION_REVIEW '):
                 rows = json.loads(line.removeprefix('CORONAHDR_SELECTION_REVIEW '))
                 self.show_activity('Waiting for your frame selection…')
+                self.frame_counts = {k:sum(r['status']==k for r in rows) for k in ('accepted','recoverable','rejected')}
+                self.update_timeline('Register')
                 selected = review_alignment_frames(self, rows, conservative=True)
+                if selected:
+                    self.frame_counts = {label:sum(r['status']==k and r['index'] in selected for r in rows)
+                        for label,k in [('accepted','accepted'),('recovered','recoverable')]}
+                    self.frame_counts['rejected'] = sum(r['status']=='rejected' for r in rows)
+                    self.update_timeline()
                 self.process.write((json.dumps(selected)+'\n').encode('utf-8'))
                 self.show_activity('Continuing processing…' if selected is not None else 'Selection cancelled…')
                 continue
@@ -1157,6 +1240,8 @@ class CoronaWindow(QMainWindow):
 
     def finish_job(self, job, exit_code):
         self.progress.setRange(0, 100)
+        if job['status'] != 'completed':
+            self.timeline.hide()
         if job['status'] == 'completed':
             self.progress.setValue(100)
             self.progress.setFormat('Complete')
@@ -1173,7 +1258,7 @@ class CoronaWindow(QMainWindow):
             message = (f'Completed. {formats} and job log are in the output folder.' if log_saved else
                        f'Completed. {formats} is ready, but the job log could not be saved in the output folder.')
             if job.get('publication') == 'standalone_final_files_v1':
-                message += ' Reports and masks are in the temporary job folder.'
+                message += ' Detailed diagnostics and masks are in the temporary job folder.'
                 for name, status in job.get('eip_status', {}).items():
                     if not status.startswith('EIP ready'):
                         self.add_warning(f'{name} — {status}. Keep the temporary job for recovery.')
@@ -1200,6 +1285,10 @@ class CoronaWindow(QMainWindow):
                 preview /= 'master.tiff'
             else:
                 preview /= 'master.tiff'
+            self.finished_master = preview
+            self.master_button.show()
+            self.report_button.setVisible(self.report_path is not None)
+            self.update_timeline('Complete')
             if self.job.get('result'):
                 folder = Path(self.job['result'])
                 if job.get('hdr_mode') == 'both':

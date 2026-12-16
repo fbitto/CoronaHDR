@@ -143,6 +143,9 @@ class FolderDialog(QDialog):
         self.alignment.setItemData(1, 'Start with qualified translations and aesthetic recovery. Keep the translation whenever rotation fails verification or does not improve alignment.', Qt.ItemDataRole.ToolTipRole)
         scroll_tooltips(self.alignment.view(), 'the alignment choices')
         layout.addWidget(self.alignment)
+        self.pick_reference = QCheckBox('Choose from ranked reference frames after preparation')
+        self.pick_reference.setToolTip('Leave off for automatic median exposure. Choose manually to compare masked corona detail and coverage before alignment.')
+        layout.addWidget(self.pick_reference)
         self.rotation_passes = ScrollSafeComboBox()
         for value, label in enumerate(('1 pass — FFT search', '2 passes — FFT and ECC refinement',
                                        '3 passes — add provisional stack refinement'), 1):
@@ -327,7 +330,7 @@ class FolderDialog(QDialog):
             from .desktop_jobs import unfinished_jobs, resume_folder_job
             selected = {role: str(Path(edit.text()).resolve()) for role, edit in self.folders.items() if edit.text()}
             matches = [(path, job) for path, job in unfinished_jobs(self.temporary.text())
-                       if job.get('folders') == selected and job.get('hdr_mode', 'aesthetic') == self.hdr_mode.currentData()
+                       if not self.pick_reference.isChecked() and job.get('folders') == selected and job.get('hdr_mode', 'aesthetic') == self.hdr_mode.currentData()
                        and job.get('alignment', 'conservative') == self.alignment.currentData()
                        and (self.alignment.currentData() != 'ael_visual' or
                             job.get('rotation_passes', 2) == self.rotation_passes.currentData())
@@ -355,7 +358,7 @@ class FolderDialog(QDialog):
                 save_intermediates=[name for name, checkbox in self.save_intermediates.items() if checkbox.isChecked()],
                 detect_hot_pixels=self.detect_hot_pixels.isChecked(), lunar_margin=self.lunar_margin.value(),
                 temporary=self.temporary.text(), destination=self.destination.text(), base_name=self.base_name.text(),
-                highlight_recovery=self.highlight_recovery.isChecked(),
+                pick_reference=self.pick_reference.isChecked(), highlight_recovery=self.highlight_recovery.isChecked(),
                 alignment=self.alignment.currentData(), rotation_passes=self.rotation_passes.currentData(),
                 output_format=self.output_format.currentData())
             self.accept()

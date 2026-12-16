@@ -114,7 +114,7 @@ Dark matching requires measured or explicitly declared temperature. If the camer
 |---|---|
 | **Load settings…** | Open a saved `*_settings.json` to restore the form and inspect available outputs and logs. Review paths, especially after changing computers. Loading settings does not start the worker or guarantee reuse of cached work. |
 | **Temporary files folder** | Starts blank. Choose a persistent, writable folder outside the inputs and output. New jobs appear in `CoronaHDR Jobs`. Older hidden jobs remain available through Resume and Cleanup. Allow tens or hundreds of GB for large jobs. Keep it connected for resume, masks, diagnostics and seam inspection. |
-| **Output folder** | Defaults to `HDR_output` beside Lights. Holds named masters, settings and the completed job log. Use a separate location from temporary files. |
+| **Output folder** | Defaults to `HDR_output` beside Lights. Holds named masters, settings, the job log and [alignment reports](#offline-alignment-reports). Use a separate location from temporary files. |
 | **Output file base name** | Enter a prefix without a path or extension. Blank uses `CoronaHDR`. For example, `Eclipse` with Both and TIFF produces `Eclipse_scientific.tiff`, `Eclipse_aesthetic.tiff`, `Eclipse_settings.json` and `Eclipse_both.log`. |
 | **Final image format** | **FITS only** (default) for astronomy tools, **TIFF only** for compatible image editors, or **FITS and TIFF** for both. Each is a linear master. The choice does not limit internal processing files. |
 
@@ -135,7 +135,17 @@ Dark matching requires measured or explicitly declared temperature. If the camer
 
 The three **Save** options write intermediate float32 TIFFs and masks in temporary storage. Enable only the stages you intend to inspect. **Cancel** closes the setup dialog. **Process folders** validates paths and starts the worker. A validation message at the bottom of the form means the job has not started.
 
+### Choose the reference
+
+Leave **Choose from ranked reference frames after preparation** off to use the usual median-exposure frame. To compare candidates, enable it under **Alignment**, then click **Process folders**. The app pauses after preparing the images. The left menu starts with the highest score. Compare it with the automatic frame on the right, zoom and pan together, then click **Use left frame**. **Show all** expands the shortlist beyond five eligible frames.
+
+The score is a visual guide out of 100. It combines noise-adjusted detail (30 points), usable corona (25), exposure near the middle of the bracket (20), shared coverage (15) and lunar fit (10). The usable score considers both the inner band from 1.05 to 1.3 lunar radii and the wider field out to three radii. A bright outer corona can hide clipping near the limb. Check the inner coverage and the thumbnails before choosing.
+
+Scores compare frames within this acquisition. The highest score cannot guarantee the most integrations or the sharpest final stack. **Resume** keeps your chosen reference. To try another, start a new stack with the same input and temporary folders, enable the picker and use a new output name. The app can reuse verified detector preparation while recalculating alignment, selection and cropping.
+
 ### Watch coronal alignment
+
+Follow the highlighted step above the preview. Counts change as the app checks each frame. A recovered frame can also be rotated, so the two counts can overlap. **View master** returns to the finished image. **Alignment report** opens the saved replay.
 
 #### Reading the FFT peak and replay
 
@@ -170,6 +180,17 @@ During fresh conservative registration the main image viewport shows each solved
 Use **Pause** or drag the slider to inspect a shift. Select an earlier pair to stop following incoming matches, then enable **Follow latest** to resume. **Refined** gives the pair shift in native X, Y pixels, positive right and down. **Total** includes the other frames on the path to the reference. These matches precede final frame selection and radiometric checks.
 
 The HDR replaces the replay in the same viewport when ready. **Show alignment replay** returns to the pairs. To replay a retained job later, choose **More → Replay saved frame alignment…** and select its `alignment` directory beside `job.json`. These small diagnostics are kept in temporary storage. Reusing saved geometry or running the separate AEL rotation solver does not generate a new conservative FFT replay.
+
+### Offline alignment reports
+
+The desktop writes two files beside the master. Both survive temporary job cleanup. For **Both**, choose the master in the HTML page or filter the CSV by `mode`.
+
+- **`Eclipse_alignment.html`** opens in a browser without a server or internet connection. Drag the FFT surface, scroll to zoom, then play or scrub the orange and cyan overlay. Select a chart point or table row to inspect the measured shift, rotation passes, fallback reason and final matrix. An older job without stored FFT measurements can still provide a frame table.
+- **`Eclipse_alignment.csv`** contains one row per input per mode, including exclusions and rejections. Import it as UTF-8. Frame indices start at zero. Blank measurements are unavailable. A translation fallback has a measured shift and zero applied rotation.
+
+**Reading the numbers.** The FFT compares a pair. Initial X and Y include the entire path to the reference. Final `x_px` and `y_px` measure the displacement of the original image center in native pixels before cropping. Positive X goes right, positive Y goes down and positive `angle_deg` turns clockwise. The final `matrix_yx` maps source coordinates in [y, x, 1] order to the reference. The applied pass reflects any later rollback for limb coverage. Raw verification diagnostics retain their solver conventions.
+
+Review the filenames, warnings and embedded thumbnails before sharing a report. If saving a report fails, check the log and available space. The completed master remains available.
 
 ### Processing dialogs
 

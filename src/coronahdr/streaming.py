@@ -610,6 +610,29 @@ def run_disk_manifest(recipe, base, output, *, prepare_only=False):
     workers = workers_for('registration inputs', len(requested), 512 << 20)
     for index, auxiliary in zip(requested, ordered_map(register_input, requested, workers)):
         auxiliaries[index] = auxiliary
+    ranking = []
+    if prepare_only and options.get('reference_mode') and not options.get('rigid_review'):
+        from .reference_choice import rank_frames, choose
+        try:
+            ranking = rank_frames(auxiliaries, original_inputs, recipe, factor)
+        except Exception as error:
+            if options['reference_mode'] == 'pick':
+                raise ValueError(f'Cannot rank references: {error}') from error
+            print(f'WARNING: Reference ranking unavailable: {error}', flush=True)
+        if options['reference_mode'] == 'pick':
+            saved = previous_report.get('picked_reference') if options.get('cache_from') else None
+            if options.pop('choose_again', False):
+                saved = None
+            if saved is not None or ranking:
+                reference = saved if saved is not None else choose(ranking)
+                if reference not in requested:
+                    raise ValueError('Saved reference is missing')
+                ref = frames[reference]
+                recipe['reference'] = checkpoint_report['picked_reference'] = reference
+                checkpoint_file.write_text(json.dumps(checkpoint_report, allow_nan=False))
+                checkpoint_file.replace(checkpoint/'report.json')
+                (output/'recipe.json').write_text(json.dumps(recipe, indent=2))
+        print('CORONAHDR_PHASE Register', flush=True)
     rigid_mode=bool(options.get('rigid_review'))
     if rigid_mode:
         from .rigid import reviewed_rigid
@@ -752,6 +775,9 @@ def run_disk_manifest(recipe, base, output, *, prepare_only=False):
         report['lunar_margin_masks'] = lunar_masks
     if options.get('cache_from') and 'prepared_overlays' in previous_report:
         report['prepared_overlays'] = previous_report['prepared_overlays']
+    report['source_shape_yx'] = list(frames[0].data.shape[:2])
+    if ranking:
+        report['reference_ranking'] = ranking
     (output/'report.json').write_text(json.dumps(report, indent=2, allow_nan=False))
     if not prepare_only:
         master.flush()

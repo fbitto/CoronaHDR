@@ -203,9 +203,25 @@ def run_folders(job_path):
         if job.get('bias_fallback') and not job['folders'].get('bias'):
             raise ValueError('For a new acquisition, select actual bias frames in the bias folder; dark roles are not inferred')
         family = job.get('camera_family', 'Canon')
+        cache = job.get('reference_cache')
+        if cache and not job.get('resume_acquisition'):
+            try:
+                cached = json.loads((Path(cache)/'report.json').read_text())
+                selected, _ = match_profile(job['folders'], cache, Path(job['work']))
+                if len(selected) != len(cached['inputs']):
+                    raise ValueError('Different light frames')
+                from .streaming import load_cached_run
+                load_cached_run(Path(cache), cached['recipe'])
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                print(f'Preparing fresh frames. Saved preparation unavailable: {error}', flush=True)
+                cache = None
+        else:
+            cache = None
         with stage('preparation and initial registration'):
             source, review = prepare_canon(job['folders'], job['work'], job_path.parent/'acquisition',
                                            camera_family=family,
+                                           **({'reference_cache': cache} if cache else {}),
+                                           **({'pick_reference': True} if job.get('pick_reference') else {}),
                                            **({'resume_from': job['resume_acquisition']} if job.get('resume_acquisition') else {}))
         job.update(profile_source=str(source.resolve()), profile_review=str(review.resolve()))
         job_path.write_text(json.dumps(job, indent=2)+'\n')
@@ -316,6 +332,7 @@ def run_folders(job_path):
             for row in rows:
                 row['include_recovered'] = row['status'] == 'recoverable'
         accepted = select_qualified_frames(rows)
+        job['alignment_rows'] = rows
         if recovery:
             # Keep the original geometry immutable for scientific runs and resume.
             from uuid import uuid4
@@ -340,6 +357,7 @@ def run_folders(job_path):
             from .ael_visual import write_review
             from .iterative_registration import RotationSettings
             review_path = job_path.parent/f'ael-visual-geometry-{uuid4().hex[:12]}.json'
+            print('CORONAHDR_PHASE Refine', flush=True)
             with stage('aesthetic rotation refinement'):
                 write_review(job['profile_source'], review_path, indices=accepted, translations=review,
                              settings=RotationSettings(passes=job.get('rotation_passes', 2)))
@@ -376,6 +394,7 @@ def run_folders(job_path):
     print(f'Using {len(accepted)} selected frames out of {len(indices)} inputs', flush=True)
     if len(accepted) != len(indices):
         warn(f'{len(indices)-len(accepted)} frames excluded by preparation checks or user selection; see the frame review and report for reasons.')
+    print('CORONAHDR_PHASE Integrate', flush=True)
     progress_stage(mode)
     if mode == 'aesthetic':
         shared = job.get('shared_crop', {})
@@ -400,6 +419,7 @@ def run_folders(job_path):
         print('Checking scientific radiometric consistency; incompatible exposures will be excluded…', flush=True)
         with stage('scientific HDR'):
             result = run_manifest(path, job['result'])
+    result['alignment_rows'] = job.get('alignment_rows', [])
     included = result['accepted_indices']
     if recovery:
         result['aesthetic_recovery'] = recovery

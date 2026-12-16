@@ -152,19 +152,32 @@ def canon_recipe(folders, work, camera_family='Canon'):
 
 
 @reuse_lights()
-def prepare_canon(folders, work, output, camera_family='Canon', *, resume_from=None):
+def prepare_canon(folders, work, output, camera_family='Canon', *, resume_from=None, pick_reference=False, reference_cache=None):
     """Use the existing detector, registration, calibration and export engine."""
     from .pipeline import run_manifest
     output = Path(output)
     if output.exists():
         raise FileExistsError(output)
     previous = Path(resume_from) if resume_from is not None else None
-    if previous is not None and (previous/'recipe.json').is_file():
+    if reference_cache:
+        checkpoint = json.loads((Path(reference_cache)/'report.json').read_text())
+        recipe = checkpoint['recipe']
+        # The previous job may have chosen a different frame. Restore the same
+        # median-exposure default as a fresh import, including exposure ties.
+        exposure = [item['metadata']['exposure_s'] for item in checkpoint['inputs']]
+        recipe['reference'] = int(np.argsort(exposure)[len(exposure)//2])
+        recipe['processing']['cache_from'] = str(reference_cache)
+        recipe['processing']['choose_again'] = True
+        print('Reusing verified detector preparation for a new reference', flush=True)
+    elif previous is not None and (previous/'recipe.json').is_file():
         recipe = json.loads((previous/'recipe.json').read_text())
     else:
         recipe = (canon_recipe(folders, work) if camera_family == 'Canon'
                   else canon_recipe(folders, work, camera_family))
     recipe.setdefault('processing', {})['decision_stage'] = 'Preparation and registration'
+    recipe['processing']['reference_mode'] = 'pick' if pick_reference else 'automatic'
+    if 'reference' in recipe:
+        recipe['processing'].setdefault('automatic_reference',recipe['reference'])
     output.mkdir(parents=True)
     manifest = output/'recipe.json'
     manifest.write_text(json.dumps(recipe, indent=2)+'\n')
@@ -184,6 +197,7 @@ def prepare_canon(folders, work, output, camera_family='Canon', *, resume_from=N
         recipe['max_shift'] = max(1024, recipe.get('max_shift', 1024))
         if previous is not None and (previous/'prepared/preparation/report.json').is_file():
             recipe['processing']['cache_from'] = str((previous/'prepared/preparation').resolve())
+            recipe['processing'].pop('choose_again',None)
             print('Resuming from completed detector preparation', flush=True)
         manifest.write_text(json.dumps(recipe, indent=2)+'\n')
         report = run_manifest(manifest, source, prepare_only=True)

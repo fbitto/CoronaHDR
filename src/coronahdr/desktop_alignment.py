@@ -22,9 +22,10 @@ class Peak(QWidget):
     def __init__(self):
         super().__init__()
         self.grid = None
+        self.zoom = 1.
         self.angle = math.pi/4
         self.setCursor(Qt.CursorShape.OpenHandCursor)
-        self.setToolTip('Drag sideways to rotate the plot. A taller peak means a closer match. The white point marks the best tested shift before fine adjustment.')
+        self.setToolTip('Drag sideways to rotate the plot. Scroll to zoom. A taller peak means a closer match. The white point marks the best tested shift before fine adjustment.')
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
 
     def set_grid(self, grid):
@@ -34,6 +35,11 @@ class Peak(QWidget):
         self.grid = grid[np.ix_(indices, indices)]
         self.axis = (indices-mid)/mid
         self.update()
+
+    def wheelEvent(self, event):
+        self.zoom = min(2., max(.6, self.zoom*1.12**(event.angleDelta().y()/120)))
+        self.update()
+        event.accept()
 
     def mousePressEvent(self, event):
         self.last = event.position().x()
@@ -49,7 +55,7 @@ class Peak(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.translate(self.width()/2, self.height()/2)
-        scale = min(self.width(), self.height())/400
+        scale = min(self.width(), self.height())/400*self.zoom
         painter.scale(scale, scale)
         a, b = math.cos(self.angle), math.sin(self.angle)
         # Orthographic projection with a fixed [-1, 1] correlation scale.
@@ -75,6 +81,9 @@ class Peak(QWidget):
         painter.setPen(QColor('#ebf7ff'))
         painter.setBrush(QColor('#ebf7ff'))
         painter.drawEllipse(top, 3.5, 3.5)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(QColor('#ffbf61'), 2))
+        painter.drawEllipse(top, 8, 8)
         painter.drawLine(top, QPointF(0, -141))
         painter.drawText(QRectF(-85, -170, 170, 24), Qt.AlignmentFlag.AlignCenter,
                          f'Peak {self.grid.max():.5f}')
@@ -113,7 +122,7 @@ class AlignmentView(QWidget):
         super().__init__()
         self.pair = None
         self.timer = QTimer(self)
-        self.timer.setInterval(40)
+        self.timer.setInterval(20)
         self.timer.timeout.connect(self.advance)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -152,7 +161,7 @@ class AlignmentView(QWidget):
         self.play.setToolTip('Play or pause the measured shift. Playback illustrates the result of registration.')
         self.play.clicked.connect(self.toggle)
         self.slider = QSlider(Qt.Orientation.Horizontal)
-        self.slider.setRange(0, 50)
+        self.slider.setRange(0, 100)
         self.slider.setToolTip('Drag left for the original positions or right for the measured alignment. Moving this slider pauses playback and leaves the stack unchanged.')
         self.slider.sliderPressed.connect(self.pause)
         self.slider.valueChanged.connect(self.draw)
