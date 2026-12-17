@@ -2,6 +2,7 @@
 import cv2
 import numpy as np
 
+from .profiling import operation
 from .ael_ecc import feature
 from .iterative_registration import refine, sample
 from .registration import valid_mask
@@ -47,6 +48,7 @@ def compose(pose, correction, origin, roi):
     return lift_matrix(swap @ np.linalg.inv(local) @ swap, 2, native_origin) @ pose
 
 
+@operation('Stack refinement')
 def propose(current, target, reference, moon, origin, pose, roi, limit, record):
     image, support = current
     stack, valid = target

@@ -7,6 +7,7 @@ from coronahdr.locking import lock_job
 import shutil
 import hashlib
 import signal
+import time
 from uuid import uuid4
 from datetime import datetime, timezone
 
@@ -493,6 +494,26 @@ def publish_job(path):
     set_job_status(path, 'completed')
 
 
+class _TransferReader:
+    """Hash the bytes as they pass through the copy or verification loop."""
+    def __init__(self, stream, action):
+        self.stream = stream
+        self.action = action
+        self.hash = hashlib.sha256()
+        self.size = os.fstat(stream.fileno()).st_size
+        self.count = 0
+        self.next_update = 0.
+
+    def read(self, length):
+        block = self.stream.read(length)
+        self.hash.update(block)
+        self.count += len(block)
+        if os.environ.get('CORONAHDR_INTERACTIVE') == '1' and time.monotonic() >= self.next_update:
+            print(f'CORONAHDR_STORAGE {self.action} {self.count} {self.size}', flush=True)
+            self.next_update = time.monotonic()+1
+        return block
+
+
 def publish_final_files(path, job, files=None):
     """Copy only final images; never overwrite or depend on the temporary drive."""
     result, destination = Path(job['result']), Path(job['destination'])
@@ -533,12 +554,20 @@ def publish_final_files(path, job, files=None):
                 with source.open('rb') as src, staging.open('xb') as dst:
                     stat = os.fstat(dst.fileno())
                     created.append((staging, stat.st_dev, stat.st_ino))
-                    shutil.copyfileobj(src, dst, length=1024*1024)
+                    original = os.fstat(src.fileno())
+                    reader = _TransferReader(src, 'Saving')
+                    shutil.copyfileobj(reader, dst, length=1024*1024)
             except FileExistsError:
                 raise OutputNameConflict(f'Output already contains {name}. Choose a different base name.') from None
-            with source.open('rb') as src, staging.open('rb') as dst:
-                digest = hashlib.file_digest(src, 'sha256').hexdigest()
-                if hashlib.file_digest(dst, 'sha256').hexdigest() != digest:
+            with staging.open('rb') as dst:
+                verification = _TransferReader(dst, 'Verifying')
+                while verification.read(1024*1024):
+                    pass
+                digest = reader.hash.hexdigest()
+                current = source.stat()
+                if (reader.count != original.st_size or verification.hash.hexdigest() != digest
+                        or not os.path.samestat(original, current)
+                        or (current.st_size, current.st_mtime_ns) != (original.st_size, original.st_mtime_ns)):
                     raise OSError(f'Copied output failed verification: {name}')
             digests[name] = digest
         if os.name == 'nt':
@@ -675,6 +704,20 @@ def main():
     import time
     started = time.monotonic()
     os.environ['CORONAHDR_ALIGNMENT_DIR'] = str(path.parent/'alignment')
+    from .profiling import profile
+    from .performance import preset
+    settings = {key: job[key] for key in ('camera_family', 'hdr_mode', 'alignment', 'rotation_passes',
+                'detect_hot_pixels', 'highlight_recovery', 'lunar_margin_px', 'output_format') if key in job}
+    settings['performance'] = preset()
+    print(f'PERFORMANCE preset={preset()}', flush=True)
+    with profile(path.parent, settings=settings):
+        _run_job(path, job, started)
+
+
+def _run_job(path, job, started):
+    import time
+    import cv2
+    cv2.setNumThreads(1)
     set_job_status(path, 'running')
     try:
         from .folder_import import progress_stage

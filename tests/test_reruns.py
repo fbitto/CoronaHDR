@@ -97,3 +97,16 @@ def test_parallel_order_matches_serial(tmp_path, monkeypatch):
         master._mmap.close()
         return {p.relative_to(folder): p.read_bytes() for p in folder.rglob('*') if p.is_file()}
     assert run(1) == run(4)
+
+
+@pytest.mark.parametrize('wide', [False, True])
+def test_sparse_mask_preserves_fits_bytes_and_padding(tmp_path, wide):
+    values = np.zeros((127, 313), dtype=np.int32 if wide else np.uint8)
+    values[44, 27] = 3
+    expected = tmp_path/'expected.fits'
+    actual = tmp_path/'actual.fits'
+    streaming.export_map(expected, values, dict(meaning='coverage', unit='1'),
+                         'int32' if wide else 'uint8')
+    for start in range(0, len(values), 32):
+        streaming._write_map_band(actual, 'coverage', values[start:start+32], values.shape, start, wide)
+    assert actual.read_bytes() == expected.read_bytes()

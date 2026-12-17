@@ -21,6 +21,7 @@ from .desktop_paths import ask_choice, ask_text, choose_directory, choose_output
 from .desktop_jobs import create_job, set_job_status, is_published
 from .desktop_cleanup import CleanupDialog, remember_location
 from .desktop_previews import HDRPreview
+from .desktop_performance import PerformanceBar
 from .desktop_style import apply_theme, heading, label_tooltips, path_tooltip, scroll_tooltips, ScrollSafeComboBox, ScrollSafeSpinBox
 
 
@@ -234,6 +235,10 @@ class CoronaWindow(QMainWindow):
         self.report = None
         self.folder_workflow = source is None
         self.process = None
+        self.storage_watch = QTimer(self)
+        self.storage_watch.setSingleShot(True)
+        self.storage_watch.setInterval(60000)
+        self.storage_watch.timeout.connect(self.storage_delayed)
         self.job_path = None
         self.loaded_log_path = None
         self.saved_log_generation = 0
@@ -337,7 +342,7 @@ class CoronaWindow(QMainWindow):
         self.more_button = QPushButton('More')
         self.more_button.setMinimumHeight(38)
         self.more_button.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self.more_button.setToolTip('Resume a stack, replay alignment, inspect coverage and exposure seams, manage temporary files or view app information.')
+        self.more_button.setToolTip('Resume a stack, inspect alignment and coverage, choose performance settings, open reports or manage temporary files.')
         menu = QMenu(self.more_button)
         menu.setToolTipsVisible(True)
         menu_items = []
@@ -360,6 +365,7 @@ class CoronaWindow(QMainWindow):
         self.seam_action.setToolTip('Choose the saved aesthetic result folder to check whether brightness jumps coincide with a change in contributing exposures. Requires per-frame weights.')
         self.seam_action.triggered.connect(self.inspect_seams)
         menu.addSeparator()
+        self.performance = PerformanceBar(menu)
         add_button_action(self.cleanup_button)
         menu.addSeparator()
         add_button_action(self.about_button)
@@ -486,6 +492,7 @@ class CoronaWindow(QMainWindow):
         self.rotation_states = {}
         self.report_path = None
         right.addWidget(self.timeline)
+        right.addWidget(self.performance)
         shortcuts = QHBoxLayout()
         self.report_button = QPushButton('Alignment report')
         self.report_button.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_FileDialogDetailedView))
@@ -916,8 +923,13 @@ class CoronaWindow(QMainWindow):
         environment = QProcessEnvironment.systemEnvironment()
         environment.insert('PYTHONUTF8', '1')
         environment.insert('PYTHONIOENCODING', 'utf-8')
+        # The job parallelizes across frames. Avoid a second pool per frame.
+        for key in ('OPENBLAS_NUM_THREADS', 'VECLIB_MAXIMUM_THREADS', 'MKL_NUM_THREADS', 'OMP_NUM_THREADS'):
+            if not environment.contains(key):
+                environment.insert(key, '1')
         environment.insert('CORONAHDR_INTERACTIVE', '1')
         environment.insert('CORONAHDR_ALIGNMENT_DIR', str(self.job_path.parent/'alignment'))
+        self.performance.start(self.process, environment, self.job_path)
         self.process.setProcessEnvironment(environment)
         self.process.readyReadStandardOutput.connect(self.read_process)
         self.process.finished.connect(self.finished)
@@ -942,6 +954,10 @@ class CoronaWindow(QMainWindow):
         self.process.start(sys.executable, [*flags, '-X', 'utf8', '-u', '-m', 'coronahdr.desktop_jobs', str(self.job_path)])
 
     def show_activity(self, text, completed=None, total=None, unit=None):
+        if unit == 'frames' and completed is None:
+            self.performance.frame(text)
+        elif unit != '%':
+            self.performance.advance(text, completed, unit)
         prefix = ''
         if self.current_stage is not None:
             names = [name for _, name in self.stage_names]
@@ -956,7 +972,7 @@ class CoronaWindow(QMainWindow):
             self.progress.setRange(0, total)
             self.progress.setValue(min(completed, total))
             label = unit or 'items'
-            self.progress.setFormat(f'%v / %m {label}')
+            self.progress.setFormat('%p%' if unit == '%' else f'%v / %m {label}')
             # Qt's default size hint reserves space for a percentage only.
             metrics = self.progress.fontMetrics()
             digit = max('0123456789', key=metrics.horizontalAdvance)
@@ -975,16 +991,37 @@ class CoronaWindow(QMainWindow):
         self.timeline.show()
 
     def set_stage(self, key):
+        self.storage_watch.stop()
         if key == 'publish':
             self.update_timeline('Export')
+            self.storage_watch.start()
         for index, (stage_key, _) in enumerate(self.stage_names):
             if stage_key == key:
                 self.current_stage = index
                 self.show_activity('Starting…')
                 return
 
+    def storage_delayed(self):
+        if self.cancel_requested or not self.process:
+            return
+        self.status.setText('No progress reported for 60 seconds. Processing may still be active. '
+                            'Check the work and output drives and keep them connected.')
+
+    def storage_progress(self, match):
+        if not self.cancel_requested:
+            self.storage_watch.start()
+            done, size = int(match[2]), int(match[3])
+            if size:
+                self.performance.advance(match[1], done, 'bytes')
+                self.show_activity(f'{match[1]} output…', min(100, 100*done//size), 100, '%')
+
     def read_process(self, final=False):
         text = self.log_decoder.decode(bytes(self.process.readAllStandardOutput()), final=final)
+        # Don't write transfer updates back to the same possibly busy drive.
+        transfer_pattern = r'CORONAHDR_STORAGE (Saving|Verifying) (\d+) (\d+)\r?'
+        if not self.buffer and (transfer := re.fullmatch(transfer_pattern + r'\n', text)):
+            self.storage_progress(transfer)
+            return
         try:
             with (self.job_path.parent/'process.log').open('a', encoding='utf-8') as stream:
                 stream.write(text)
@@ -1006,6 +1043,13 @@ class CoronaWindow(QMainWindow):
             lines.append(self.buffer)
             self.buffer = ''
         for line in lines:
+            transfer = re.fullmatch(transfer_pattern, line)
+            if transfer:
+                self.storage_progress(transfer)
+                continue
+            if line.startswith(('CORONAHDR_DECISION ', 'CORONAHDR_SELECTION_REVIEW ',
+                                'CORONAHDR_FRAME_REVIEW ', 'CORONAHDR_REFERENCE')):
+                self.storage_watch.stop()
             if line.startswith('CORONAHDR_COUNTS '):
                 self.frame_counts = json.loads(line.removeprefix('CORONAHDR_COUNTS '))
                 self.update_timeline()
@@ -1027,9 +1071,14 @@ class CoronaWindow(QMainWindow):
                     self.report_path = Path(self.job['destination'])/filename
                 continue
             if line.startswith('CORONAHDR_PHASE '):
+                self.performance.advance(None)
                 self.update_timeline(line.split()[-1])
                 continue
             state = re.match(r'Frame (\d+): (rotated|translation_fallback)|Stack pass (\d+): (accepted)',line)
+            if line.startswith('Stack pass '):
+                self.performance.frame('Stack pass')
+            elif state:
+                self.performance.frame('Rotation')
             if state:
                 self.rotation_states[state[1] or state[3]] = state[2] or 'rotated'
                 self.frame_counts.update(rotated=list(self.rotation_states.values()).count('rotated'))
@@ -1101,6 +1150,8 @@ class CoronaWindow(QMainWindow):
                 else:
                     self.show_activity('Preparing images', done, total, 'frames')
             elif row_match:
+                if not self.cancel_requested:
+                    self.storage_watch.start()
                 done, total = int(row_match[1]), int(row_match[2])
                 if done == total:
                     self.show_activity('Writing diagnostics and master files…')
@@ -1113,9 +1164,9 @@ class CoronaWindow(QMainWindow):
             elif line.startswith('Saved ') and ' intermediate ' in line:
                 self.show_activity('Saving linear intermediate images and masks…')
             elif line.startswith('Defect candidates frame'):
-                self.show_activity('Checking persistent detector defects…')
+                self.show_activity('Checking persistent detector defects…', unit='frames')
             elif line.startswith('Prepared defect-handled frame'):
-                self.show_activity('Preparing detector-corrected images…')
+                self.show_activity('Preparing detector-corrected images…', unit='frames')
 
     def view_job_log(self):
         if self.log_dialog is not None:
@@ -1184,6 +1235,7 @@ class CoronaWindow(QMainWindow):
         self.warning_panel.show()
 
     def cancel_job(self):
+        self.storage_watch.stop()
         if self.process and self.process.state() != QProcess.ProcessState.NotRunning:
             self.cancel_requested = True
             self.cancel_button.setEnabled(False)
@@ -1202,6 +1254,8 @@ class CoronaWindow(QMainWindow):
 
     def finished(self, exit_code, exit_status):
         self.read_process(final=True)
+        self.performance.stop()
+        self.storage_watch.stop()
         self.cancel_button.setEnabled(False)
         self.cancel_button.hide()
         self.form_widget.setEnabled(True)
@@ -1309,6 +1363,7 @@ class CoronaWindow(QMainWindow):
 
     def process_error(self, error):
         if error == QProcess.ProcessError.FailedToStart:
+            self.performance.stop()
             self.progress.setRange(0, 100)
             self.progress.setFormat('Failed')
             self.progress.setValue(0)
@@ -1349,4 +1404,22 @@ def launch(source=None, review=None):
                         'import coronahdr.desktop_jobs, rawpy, cv2, scipy, astropy.io.fits'],
                        check=True, timeout=90)
         QTimer.singleShot(100, window.close)
-    return app.exec()
+    if os.environ.get('CORONAHDR_PROFILE') != '1':
+        return app.exec()
+    from uuid import uuid4
+    from .profiling import profile
+    from .work_paths import default_work_directory
+    with profile(default_work_directory()/'scratch'/f'desktop-{uuid4().hex}', 'desktop') as session:
+        timer = QTimer()
+        timer.setTimerType(Qt.TimerType.PreciseTimer)
+        last_tick = time.monotonic()
+
+        def heartbeat():
+            nonlocal last_tick
+            now = time.monotonic()
+            session.delays.append(max(0., (now-last_tick)*1000-50))
+            last_tick = now
+
+        timer.timeout.connect(heartbeat)
+        timer.start(50)
+        return app.exec()

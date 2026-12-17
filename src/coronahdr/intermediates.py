@@ -8,6 +8,7 @@ import tifffile
 
 from .calibration import calibrate, sample_defective, select_dark
 from .pipeline import load_item
+from .performance import format_size
 from .sensor import SensorFrame, level_map
 from .streaming import CachedFrame, bands, load_cached_run, sample_band, slice_input
 
@@ -98,8 +99,8 @@ def export_intermediates(source, result, output, indices, stages, rows=96, warn=
         if 'registered' in stages and index in result['accepted_indices']:
             estimated += int(np.prod(result['output']['shape_yx']))*((12 if frames[index].data.ndim == 3 else 4)+9)
     if estimated*1.02 > shutil.disk_usage(output.parent).free:
-        raise OSError(f'Insufficient external disk space for intermediate exports: approximately {estimated/2**30:.2f} GiB required')
-    message = f'Intermediate exports require approximately {estimated/2**30:.2f} GiB additional disk space'
+        raise OSError(f'Insufficient external disk space for intermediate exports: approximately {format_size(estimated)} required')
+    message = f'Intermediate exports require approximately {format_size(estimated)} additional disk space'
     if warn:
         warn(message)
     else:

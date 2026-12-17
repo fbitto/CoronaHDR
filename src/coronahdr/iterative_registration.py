@@ -4,6 +4,7 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 from scipy.fft import rfft2, irfft2
+from .profiling import operation
 
 
 @dataclass(frozen=True)
@@ -24,6 +25,7 @@ def sample(image, matrix):
     return cv2.warpAffine(image, matrix, image.shape[::-1], flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP)
 
 
+@operation('Rotation search')
 def coarse(a, b, train):
     """FFT normalized correlation within 64 native pixels of the lunar seed.
 
@@ -81,6 +83,7 @@ def displacement(before, after):
                 control_px=float(distances.max()))
 
 
+@operation('ECC refinement')
 def refine(a, b, train, support, seed):
     """Run ECC at quarter and half native resolution, preserving area-mean centres."""
     w = seed.copy()

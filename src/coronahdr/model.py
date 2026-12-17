@@ -52,10 +52,18 @@ class Frame:
     def masks(self):
         a, m = self.data, self.metadata
         finite = np.isfinite(a).all(axis=-1) if a.ndim == 3 else np.isfinite(a)
+        keys = ('coverage', 'lunar', 'saturation', 'low_signal', 'defective')
+        if not m.get('defective_pixels_xy') and all(key in self.auxiliary for key in keys):
+            masks = {key: np.asarray(self.auxiliary[key], dtype=bool) for key in keys}
+            for key, mask in masks.items():
+                if mask.shape != finite.shape:
+                    raise ValueError(f'Invalid auxiliary {key} mask shape')
+            masks['defective'] = masks['defective'] | ~finite
+            return masks
         maximum = a.max(axis=-1) if a.ndim == 3 else a
-        y, x = np.indices(a.shape[:2])
         lunar = np.zeros(finite.shape, bool)
         if m['lunar_disk'] is not None:
+            y, x = np.ogrid[:a.shape[0], :a.shape[1]]
             cx, cy, radius = m['lunar_disk']
             lunar = (x-cx)**2 + (y-cy)**2 <= (radius + m.get('limb_margin_px', 4))**2
         defective = ~finite

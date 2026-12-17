@@ -308,6 +308,50 @@ The final stack uses one transform per frame. If a later pass fails, an earlier 
 
 The warning panel shows the latest four distinct warnings. A warning can describe a limitation of the chosen method even when the run succeeds. If the run stops, read the final error and the lines immediately above it. The example fragments below omit filenames, counts and timings that vary by job. Frame indices start at **0**. Progress counters such as `3/9` count completed work.
 
+#### Measuring speed and memory
+
+Choose **More → Performance** before starting or resuming a stack. The app remembers your preset on this computer. The preset changes how many tasks can run at once. It leaves the image processing settings and frame selection unchanged.
+
+| Preset | When to use it |
+|---|---|
+| **Automatic** | Default. Adapts the worker count to the processing stage, available memory and image dimensions. |
+| **Balanced** | When using other applications. Limits parallel frame workers to half the logical cores, with a minimum of one, and budgets up to 40% of available memory for these tasks. |
+| **Maximum** | When stacking is the priority. Allows up to six workers for registration inputs and exposure matching and four for visual registration. Memory limits and pressure checks still apply. More workers may give little benefit on a busy drive. |
+
+During processing, the live panel shows the stack worker’s CPU use, resident RAM and speed. **100% CPU** means one fully occupied core. The speed switches between frames per minute, rows per second and file transfer rate. A dash means there are too few recent measurements. The panel updates once per second without requiring a profile.
+
+For detailed job reports, enable **More → Performance → Record performance report** before starting a stack. This choice lasts for the session. Use **Open performance report…** in the same menu to select a saved `performance.html`.
+
+The log shows elapsed time, CPU time, memory and worker counts. Divide CPU seconds by elapsed seconds to estimate average cores used. For example, 90 CPU seconds in 60 elapsed seconds means 1.5 cores on average. A stage reading large images from an external disk may spend much of its time waiting. The log's peak resident memory covers the process lifetime.
+
+To profile the desktop itself as well as the stack worker, launch from a source installation with profiling enabled.
+
+**macOS or Linux**
+
+```sh
+CORONAHDR_PROFILE=1 uv run --locked coronahdr
+```
+
+**Windows PowerShell**
+
+```powershell
+$env:CORONAHDR_PROFILE = "1"
+uv run --locked coronahdr
+Remove-Item Env:CORONAHDR_PROFILE
+```
+
+Run a stack as usual. Open **performance.html** in the temporary job folder after processing finishes. Choose a metric and move across the chart to see which stage was running. **performance.csv** lists stage and operation totals. **performance.json** includes the individual samples. Copy these files before cleaning up the job. The desktop writes its own report on exit under `scratch/desktop-…` in the default working directory. Its console message gives the exact location.
+
+The profiler samples roughly twice per second and checks the job folder size every five seconds. Short peaks can fall between samples. Swap and available memory cover the whole computer. Disk counters cover the process across all drives. Stage times include nested stages, and operation times add the work of concurrent threads. Adding them together double-counts work.
+
+Worker counts depend on available memory, image size and the operation. Ordered frame processing reduces concurrency under memory pressure or when swap grows rapidly. The app preserves input order when combining results. Drag a preview slider and release it to render the new value. **Show unfiltered preview** reuses the current stretch at every zoom.
+
+During integration and final export, the desktop warns after 60 seconds without a progress update. A slow drive or a long calculation can cause this. Keep the work and output drives connected. The warning clears when progress resumes. **Saving** and **Verifying** show progress for the current file. CoronaHDR computes a SHA-256 digest while copying and checks the saved file against it.
+
+The third rotation pass reuses aligned feature crops when memory permits. Empty bands in temporary integer FITS masks can occupy less disk space on filesystems that support sparse files. The masks retain their full dimensions and read back as zeros in those bands.
+
+Developers can run `uv run --locked python scripts/benchmark_resources.py` for a synthetic worker, storage and image-band comparison. The script checks numerical agreement and uses disposable files in the default scratch folder. Run it while other stacks are idle.
+
 #### Normal progress
 
 | Log fragment or status | Meaning and action |

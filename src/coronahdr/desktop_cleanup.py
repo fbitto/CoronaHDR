@@ -11,18 +11,12 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QDialog, QDialogButtonBo
 from .cleanup import clean_jobs, scan_jobs
 from .desktop_paths import choose_directory
 from .desktop_style import scroll_tooltips
+from .performance import format_size
 
 
 def locations():
     value = QSettings('CoronaHDR', 'CoronaHDR').value('temporary_locations', [])
     return [value] if isinstance(value, str) else list(value or [])
-
-
-def format_size(size):
-    for unit in ('B', 'KiB', 'MiB', 'GiB', 'TiB'):
-        if size < 1024 or unit == 'TiB':
-            return f'{size:.0f} {unit}' if unit == 'B' else f'{size:.2f} {unit}'
-        size /= 1024
 
 
 def remember_location(path):

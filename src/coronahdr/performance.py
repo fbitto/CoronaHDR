@@ -16,6 +16,34 @@ else:
 import subprocess
 import sys
 import time
+from . import profiling
+
+
+PRESETS = {
+    'automatic': 'Adapt worker counts to available memory, image size and processing stage.',
+    'balanced': 'Use at most half the logical cores and a smaller memory budget to leave room for other apps.',
+    'maximum': 'Allow extra workers for registration and exposure matching when memory permits. Large images can still run serially.',
+}
+
+
+def preset():
+    choice = os.environ.get('CORONAHDR_PERFORMANCE')
+    return choice if choice in PRESETS else 'automatic'
+
+
+def _cpu_limit():
+    cores = os.cpu_count() or 1
+    return max(1, cores//2 if preset() == 'balanced' else cores-1)
+
+
+def format_size(size):
+    """Display byte counts in binary units without changing stored measurements."""
+    if size is None:
+        return 'unknown'
+    for unit in ('B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB'):
+        if size < 1024 or unit == 'PiB':
+            return f'{size:.0f} {unit}' if unit == 'B' else f'{size:.2f} {unit}'
+        size /= 1024
 
 
 def available_memory():
@@ -43,7 +71,7 @@ def integration_rows(width, requested):
     return min(requested, max(32, available // (8 * width * 384)))
 
 
-def detector_workers(shape, count):
+def detector_workers(shape, count, cfa=False):
     """Bound full-frame candidate scans; unknown memory falls back to serial."""
     try:
         memory = psutil.virtual_memory().total if os.name == 'nt' else os.sysconf('SC_PHYS_PAGES')*os.sysconf('SC_PAGE_SIZE')
@@ -51,15 +79,22 @@ def detector_workers(shape, count):
         if available is None:
             return 1
         pixels = int(shape[0])*int(shape[1])*(int(shape[2]) if len(shape) == 3 else 1)
-        per_frame = max(pixels*96, 1)
-        budget = min(int(memory*.25), int(available*.5))
-        return max(1, min(2, count, max(1, (os.cpu_count() or 1)-1), budget//per_frame))
+        # CFA scans process one quarter-resolution phase at a time.
+        per_frame = max(pixels*(80 if cfa else 96), 1)
+        budget = min(int(memory*.25), int(available*(.4 if preset() == 'balanced' else .5)))
+        return max(1, min(2, count, _cpu_limit(), budget//per_frame))
     except (OSError, ValueError, KeyError, TypeError):
         return 1
 
 
 @contextmanager
 def stage(name):
+    with profiling.phase(name), _timing(name):
+        yield
+
+
+@contextmanager
+def _timing(name):
     start = time.perf_counter()
     cpu = time.process_time()
     if os.name == 'nt':
@@ -67,7 +102,7 @@ def stage(name):
             yield
         finally:
             print(f'PERFORMANCE {name}: wall={time.perf_counter()-start:.3f}s, '
-                  f'cpu={time.process_time()-cpu:.3f}s, process_peak_rss={peak_memory()} bytes', flush=True)
+                  f'cpu={time.process_time()-cpu:.3f}s, process_peak_rss={format_size(peak_memory())}', flush=True)
         return
     before = resource.getrusage(resource.RUSAGE_SELF)
     try:
@@ -76,24 +111,67 @@ def stage(name):
         usage = resource.getrusage(resource.RUSAGE_SELF)
         rss = usage.ru_maxrss if sys.platform == 'darwin' else usage.ru_maxrss*1024
         print(f'PERFORMANCE {name}: wall={time.perf_counter()-start:.3f}s, '
-              f'cpu={time.process_time()-cpu:.3f}s, process_peak_rss={rss} bytes, '
+              f'cpu={time.process_time()-cpu:.3f}s, process_peak_rss={format_size(rss)}, '
               f'input_blocks={usage.ru_inblock-before.ru_inblock}, output_blocks={usage.ru_oublock-before.ru_oublock}', flush=True)
 
 
 def workers_for(name, count, task_bytes, cap=4, shared=0):
     """Leave a core and at least 40% of currently available RAM for other work."""
     available = available_memory()
-    budget = (available or 0)*3//5 - shared
-    workers = max(1, min(count, cap, (os.cpu_count() or 1)-1, budget//max(1, task_bytes)))
-    print(f'PERFORMANCE {name}: workers={workers}, available_bytes={available}', flush=True)
+    mode = preset()
+    if mode == 'maximum':
+        cap = {'registration inputs': 6, 'matching': 6, 'recovery': 6,
+               'visual registration': 4}.get(name, cap)
+    budget = (available or 0)*(2 if mode == 'balanced' else 3)//5 - shared
+    workers = max(1, min(count, cap, _cpu_limit(), budget//max(1, task_bytes)))
+    profiling.workers(name, workers)
+    print(f'PERFORMANCE {name}: workers={workers}, available_memory={format_size(available)}', flush=True)
     return workers
 
 
+def _pressure():
+    """System swap already in use at launch is not evidence of thrashing."""
+    try:
+        info = profiling.counters()
+        return info.get('pressure', 1) > 1, info.get('swap', 0)
+    except (OSError, KeyError, AttributeError):
+        return False, 0
+
+
+@profiling.operation('Wait for ordered worker')
+def _result(future):
+    return future.result()
+
+
 def ordered_map(function, items, workers):
-    """Limit queued results even when the first frame is slow."""
+    """Bound outstanding work and drain in input order under memory pressure."""
+    from collections import deque
     from concurrent.futures import ThreadPoolExecutor
     if workers == 1:
         yield from map(function, items)
-    else:
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            yield from pool.map(function, items, buffersize=max(1, workers-1))
+        return
+    high, swap = _pressure()
+    limit = 1 if high else workers
+    if high:
+        profiling.backoff(function, limit)
+    check_at = time.monotonic()+2
+    pending = deque()
+    iterator = iter(items)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        while True:
+            if limit > 1 and time.monotonic() >= check_at:
+                high, current = _pressure()
+                if high or current-swap >= 64 << 20:
+                    limit = max(1, limit//2)
+                    profiling.backoff(function, limit)
+                swap = current
+                check_at = time.monotonic()+2
+            while len(pending) < limit:
+                try:
+                    item = next(iterator)
+                except StopIteration:
+                    break
+                pending.append(pool.submit(function, item))
+            if not pending:
+                return
+            yield _result(pending.popleft())

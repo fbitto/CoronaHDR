@@ -346,6 +346,84 @@ def test_filters_persist_across_all_zoom_levels(monkeypatch, tmp_path):
     widget.close()
 
 
+def test_unfiltered_comparison_reuses_native_pixels(monkeypatch, tmp_path):
+    from coronahdr import corona_filters, desktop_previews
+    app = QApplication.instance() or QApplication([])
+    widget = HDRPreview()
+    widget.neutral.setChecked(False)
+    path = tmp_path/'master.tif'
+    data = np.linspace(.01, 1, 131*33, dtype=np.float32).reshape(131, 33)
+    data[129, 2] = np.nan
+    tifffile.imwrite(path, data)
+    widget.paths['corona'] = path
+    widget.filter_checkbox.blockSignals(True)
+    widget.filter_checkbox.setChecked(True)
+    widget.filter_checkbox.blockSignals(False)
+    widget.filter_context = dict(protect_achf=True)
+    tasks = []
+
+    class Pool:
+        def start(self, task):
+            tasks.append(task)
+
+    def layers(array, context, *, diagnostics, mask_only, max_side):
+        diagnostics['mask'] = array < .2
+        return np.isfinite(array), []
+
+    monkeypatch.setattr(desktop_previews.QThreadPool, 'globalInstance', lambda: Pool())
+    monkeypatch.setattr(corona_filters, 'image_filter_layers', layers)
+    monkeypatch.setattr(corona_filters, 'lunar_blend_transition', lambda *args: None)
+    monkeypatch.setattr(corona_filters, 'blend_layers', lambda display, *args: display * .5)
+    expected = render_preview(path, levels=widget.levels())[0]
+    widget.refresh()
+    widget.unfiltered.setChecked(True)  # Switch while the worker is pending.
+    tasks[0].run()
+    assert widget.images['corona'] == expected
+    overlay = widget.filter_diagnostics['overlay']
+    for zoom in ('fit', 1., 2.):
+        widget.set_zoom(zoom)
+        widget.unfiltered.setChecked(False)
+        assert widget.images['corona'] != expected
+        widget.unfiltered.setChecked(True)
+        assert widget.images['corona'] == expected
+        assert widget.filter_diagnostics['overlay'] is overlay
+    widget.filter_strength.setValue(60)
+    assert len(tasks) == 1
+    widget.unfiltered.setChecked(False)
+    assert len(tasks) == 2
+    tasks[-1].run()
+    widget.sliders['corona'].setValue(10)
+    assert len(tasks) == 3
+    tasks[-1].run()
+    path.unlink()
+    widget.unfiltered.setChecked(True)
+    assert len(tasks) == 4
+    widget.close()
+
+
+def test_preview_drag_submits_only_final_value(monkeypatch, tmp_path):
+    from coronahdr import desktop_previews
+    app = QApplication.instance() or QApplication([])
+    widget = HDRPreview()
+    widget.paths['corona'] = tmp_path/'master.fits'
+    tasks = []
+
+    class Pool:
+        def start(self, task):
+            tasks.append(task)
+
+    monkeypatch.setattr(desktop_previews.QThreadPool, 'globalInstance', lambda: Pool())
+    slider = widget.sliders['corona']
+    slider.setSliderDown(True)
+    for i in range(1, 11):
+        slider.setSliderPosition(i)
+    assert not tasks
+    slider.setSliderDown(False)
+    assert len(tasks) == 1
+    assert tasks[0].levels['exposure'] == 1.
+    widget.close()
+
+
 def test_zoom_selection_persists_after_focus_moves():
     from coronahdr.desktop_style import STYLE, apply_theme
     app = QApplication.instance() or QApplication([])

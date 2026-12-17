@@ -3,6 +3,7 @@ import numpy as np
 from scipy.ndimage import gaussian_filter, binary_erosion, map_coordinates, shift
 from scipy.optimize import least_squares
 from skimage.registration import phase_cross_correlation
+from .profiling import operation
 
 
 def translate(array, delta, order=1):
@@ -17,6 +18,7 @@ def valid_mask(frame):
     return masks['coverage'] & ~(masks['lunar'] | masks['saturation'] | masks['low_signal'] | masks['defective'])
 
 
+@operation('FFT translation')
 def _coarse_shift(r, m, rm, mm, preview):
     if preview is not None and r.shape == m.shape:
         # Same masked FFT and tie handling as skimage's phase_cross_correlation.

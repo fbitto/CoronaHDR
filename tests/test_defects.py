@@ -194,7 +194,14 @@ def test_derived_preparation_profile_is_reusable_and_original_is_immutable(tmp_p
         monkeypatch.setattr('coronahdr.performance.detector_workers', lambda *args: 2)
         _, parallel = build_profile(source, review, list(range(4)), tmp_path/'parallel-check', mode, apply_policy=False, work_directory=tmp_path)
         assert serial == parallel
+    monkeypatch.setattr('coronahdr.defects.workers_for', lambda *args, **kwargs: 1)
+    baseline, serial_summary = build_profile(source, review, list(range(4)), tmp_path/'baseline', mode, work_directory=tmp_path)
+    monkeypatch.setattr('coronahdr.defects.workers_for', lambda *args, **kwargs: 3)
     profile, summary = build_profile(source, review, list(range(4)), tmp_path/'derived', mode, work_directory=tmp_path)
+    assert summary == serial_summary
+    assert list(summary['per_frame']) == ['0', '1', '2', '3']
+    for array in baseline.glob('prepared_*/*.npy'):
+        np.testing.assert_array_equal(np.load(array), np.load(profile/array.relative_to(baseline)))
     assert sorted(summary['pixels_xy']) == sorted(points)
     assert profile != source
     prepared, _, _ = load_cached_run(profile, recipe)
@@ -366,3 +373,34 @@ def test_profile_repairs_only_full_frame_candidates_in_each_sub(tmp_path, state)
         assert prepared[1].metadata['repair_defects_xyc'] == [[60, 50, 0]]
         np.testing.assert_array_equal(prepared[1].data[..., 1:],
                                       np.load(work/'prepared_001/data.npy')[..., 1:])
+
+
+@pytest.mark.parametrize('cfa', [True, False])
+def test_sparse_neighborhood_matches_full_filters(cfa):
+    from scipy.ndimage import maximum_filter, median_filter, uniform_filter
+    rng = np.random.default_rng(18)
+    data = rng.normal(100., 1., (193, 191))
+    data[6::12, 4::11] += 200
+    data[13, 16] = np.nan
+    data[30:32, 30:32] += 400
+    valid = rng.random(data.shape) > .005
+    hits, support = candidates(data, valid, cfa=cfa)
+    step = 2 if cfa else 1
+    footprint = np.ones((5, 5), bool)
+    footprint[2, 2] = False
+    for y in range(step):
+        for x in range(step):
+            region = np.s_[y::step, x::step]
+            a = data[region]
+            v = valid[region] & np.isfinite(a)
+            safe = np.where(v, a, 0.)
+            baseline = median_filter(safe, footprint=footprint, mode='constant')
+            residual = a-baseline
+            good = uniform_filter(v.astype(float), size=5, mode='constant') >= 1-1e-12
+            noise = 1.4826*np.median(np.abs(residual[good]-np.median(residual[good])))
+            local = 1.4826*median_filter(np.abs(np.nan_to_num(residual)), size=5, mode='constant')
+            floor = np.finfo(float).eps*max(float(np.median(np.abs(a[good]))), 1.)*32
+            threshold = np.maximum(np.maximum(12*local, 12*noise), np.maximum(.02*np.abs(baseline), floor))
+            maximum = maximum_filter(safe, footprint=footprint, mode='constant')
+            np.testing.assert_array_equal(hits[region], good & (residual > threshold) & (a-maximum > threshold))
+            np.testing.assert_array_equal(support[region], good)

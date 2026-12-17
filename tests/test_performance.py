@@ -44,3 +44,29 @@ def test_stage_reports_even_when_work_fails(capsys):
             raise ValueError('failure')
     output = capsys.readouterr().out
     assert 'PERFORMANCE test:' in output and 'process_peak_rss=' in output
+    assert ' bytes' not in output
+
+
+def test_worker_log_scales_available_memory(monkeypatch, capsys):
+    from coronahdr import performance
+    for size, label in [(None, 'unknown'), (0, '0 B'), (1023, '1023 B'), (1024, '1.00 KiB'),
+                        (1536*1024, '1.50 MiB'), (8*1024**3, '8.00 GiB'), (1024**4, '1.00 TiB')]:
+        monkeypatch.setattr(performance, 'available_memory', lambda: size)
+        performance.workers_for('test', 2, 1024)
+        assert f'available_memory={label}' in capsys.readouterr().out
+
+
+def test_preset_limits_and_low_memory_fallback(monkeypatch):
+    from coronahdr import performance
+    monkeypatch.setattr(os, 'cpu_count', lambda: 10)
+    monkeypatch.setattr(performance, 'available_memory', lambda: 10_000)
+    for mode, matching, integration, memory in [('automatic', 4, 8, 3), ('balanced', 4, 5, 2),
+                                                ('maximum', 6, 8, 3), ('unknown', 4, 8, 3)]:
+        monkeypatch.setenv('CORONAHDR_PERFORMANCE', mode)
+        assert performance.workers_for('matching', 20, 100) == matching
+        assert performance.workers_for('integration', 20, 100, cap=8) == integration
+        assert performance.workers_for('test', 20, 2000) == memory
+        assert performance.workers_for('light preparation', 20, 100, cap=2) == 2
+    monkeypatch.setattr(performance, 'available_memory', lambda: None)
+    monkeypatch.setenv('CORONAHDR_PERFORMANCE', 'maximum')
+    assert performance.workers_for('matching', 20, 100) == 1

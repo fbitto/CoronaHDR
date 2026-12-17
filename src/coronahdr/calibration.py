@@ -2,6 +2,7 @@
 from dataclasses import dataclass
 import warnings
 import numpy as np
+from .profiling import operation
 from .sensor import SensorFrame, PHASES, phase_map, level_map
 
 
@@ -150,6 +151,7 @@ def select_dark(frame, darks):
     return matches[0]
 
 
+@operation('Detector calibration')
 def calibrate(frame, bias=None, dark=None, flat=None):
     if frame.metadata['role'] != 'light':
         raise ValueError('Only light frames can enter the HDR path')

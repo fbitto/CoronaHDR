@@ -3,13 +3,16 @@ import json
 import shutil
 import hashlib
 import platform
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
-from scipy.ndimage import maximum_filter, median_filter, uniform_filter
+from scipy.ndimage import median_filter, uniform_filter
+
+from .profiling import operation
+from .performance import format_size, ordered_map, workers_for
 
 
+@operation('Detector candidates')
 def candidates(data, valid, *, cfa=True):
     """Test each phase/channel independently; isolated peaks only."""
     if data.shape != valid.shape or data.ndim not in (2, 3) or (data.ndim == 3 and data.shape[-1] != 3) or (cfa and data.ndim != 2):
@@ -34,12 +37,25 @@ def candidates(data, valid, *, cfa=True):
                 continue
             center = np.median(residual[good])
             noise = 1.4826*np.median(np.abs(residual[good]-center))
-            local = 1.4826*median_filter(np.abs(np.nan_to_num(residual)), size=5, mode='constant')
             floor = np.finfo(float).eps*max(float(np.median(np.abs(a[good]))), 1.)*32
-            threshold = np.maximum(np.maximum(12*local, 12*noise), np.maximum(.02*np.abs(baseline), floor))
-            neighbor_max = maximum_filter(safe, footprint=footprint, mode='constant')
-            found[y::stride, x::stride] = good & (residual > threshold) & (a-neighbor_max > threshold)
             eligible[y::stride, x::stride] = good
+            # The local threshold can only increase the global cutoff. Evaluate
+            # the two 5x5 windows solely at pixels that could still pass.
+            threshold = np.maximum(np.maximum(.02*np.abs(baseline), floor), 12*noise)
+            yy, xx = np.nonzero(good & (residual > threshold))
+            if not len(yy):
+                continue
+            residual_windows = np.lib.stride_tricks.sliding_window_view(residual, (5, 5))
+            value_windows = np.lib.stride_tricks.sliding_window_view(safe, (5, 5))
+            for start in range(0, len(yy), 16384):
+                iy, ix = yy[start:start+16384], xx[start:start+16384]
+                # 'good' requires the full window, including all 24 neighbours.
+                window = np.abs(np.nan_to_num(residual_windows[iy-2, ix-2]))
+                local = 1.4826*np.median(window, axis=(1, 2), overwrite_input=True)
+                peak = value_windows[iy-2, ix-2][:, footprint].max(axis=1)
+                limit = np.maximum(threshold[iy, ix], 12*local)
+                found[y::stride, x::stride][iy, ix] = ((residual[iy, ix] > limit)
+                                                        & (a[iy, ix]-peak > limit))
     return found, eligible
 
 
@@ -76,6 +92,7 @@ def confirm(records, matrices, shape, min_views=3, fraction=.6, min_motion=8.):
                         minimum_relative_peak=.02))
 
 
+@operation('Confirm recurrence')
 def confirm_by_exposure(records, matrices, shape, exposures, indices):
     """Each exposure tier must independently establish recurrence and motion."""
     if not (len(records) == len(matrices) == len(exposures) == len(indices)):
@@ -157,7 +174,7 @@ def build_profile(source, review, indices, destination, mode, *, apply_policy=Tr
     from .calibration import calibrate, select_dark
     from .pipeline import load_item
     from .sensor import SensorFrame, level_map
-    from .streaming import CachedFrame, cache_prepared, load_cached_run, release_pages
+    from .streaming import CachedFrame, cache_prepared, load_cached_run
     source, destination = Path(source), Path(destination)
     from .work_paths import work_exclusion_root
     work = Path(work_directory).resolve() if work_directory is not None else work_exclusion_root()
@@ -185,11 +202,14 @@ def build_profile(source, review, indices, destination, mode, *, apply_policy=Tr
     records, poses, signature, measurements = [], [], None, []
     from .performance import detector_workers
     detector_shape = frames[reliable[0]].data.shape
-    if old['inputs'][reliable[0]]['metadata'].get('state') == 'linear_cfa':
+    cfa = old['inputs'][reliable[0]]['metadata'].get('state') == 'linear_cfa'
+    if cfa:
         detector_shape = detector_shape[:2]
-    workers = detector_workers(detector_shape, len(reliable))
+    workers = detector_workers(detector_shape, len(reliable), cfa)
     if shutil.disk_usage(destination).free < np.prod(detector_shape)*2*len(reliable):
         workers = 1
+    from . import profiling
+    profiling.workers('Detector scan', workers)
     print(f'Detector candidate scan workers: {workers}', flush=True)
     def scan(index):
         item = dict(old['recipe']['frames'][index], path=old['inputs'][index]['path'])
@@ -215,22 +235,21 @@ def build_profile(source, review, indices, destination, mode, *, apply_policy=Tr
         return current, pair, dict(index=index, exposure_s=frame.metadata['exposure_s'],
             candidates=int(detected.sum()), eligible_samples=int(eligible.sum()),
             source_sha256=frame.metadata['source_sha256'])
-    with ThreadPoolExecutor(max_workers=workers) as executor:
-        for index, result in zip(reliable, executor.map(scan, reliable)):
-            if result is None:
-                summary = dict(count=0, applied=False, mode=mode, pixels_xy=[],
-                    skipped_reason='Native detector metadata required; mono/RGB exports must declare defect_grid=native_unregistered. Registered, resized or stacked images cannot establish a sensor map')
-                (destination/'detection.json').write_text(json.dumps(summary, indent=2)+'\n')
-                return source, summary
-            current, pair, measurement = result
-            if signature is not None and current != signature:
-                raise ValueError('Defect confirmation requires matching sensor, state, native grid origin/shape and gain')
-            signature = current
-            pair = [np.load(path, mmap_mode='r') for path in pair]
-            records.append(pair)
-            poses.append(geometry['matrices_yx'][str(index)])
-            measurements.append(measurement)
-            print(f'Defect candidates frame {index}: {measurement["candidates"]}', flush=True)
+    for index, result in zip(reliable, ordered_map(scan, reliable, workers)):
+        if result is None:
+            summary = dict(count=0, applied=False, mode=mode, pixels_xy=[],
+                skipped_reason='Native detector metadata required; mono/RGB exports must declare defect_grid=native_unregistered. Registered, resized or stacked images cannot establish a sensor map')
+            (destination/'detection.json').write_text(json.dumps(summary, indent=2)+'\n')
+            return source, summary
+        current, pair, measurement = result
+        if signature is not None and current != signature:
+            raise ValueError('Defect confirmation requires matching sensor, state, native grid origin/shape and gain')
+        signature = current
+        pair = [np.load(path, mmap_mode='r') for path in pair]
+        records.append(pair)
+        poses.append(geometry['matrices_yx'][str(index)])
+        measurements.append(measurement)
+        print(f'Defect candidates frame {index}: {measurement["candidates"]}', flush=True)
     shape = records[0][0].shape
     summary = confirm_by_exposure(records, poses, shape,
         [m['exposure_s'] for m in measurements], reliable)
@@ -271,11 +290,18 @@ def build_profile(source, review, indices, destination, mode, *, apply_policy=Tr
         return source, summary
     estimated = sum(frames[i].data.nbytes+np.prod(frames[i].data.shape[:2])*16 for i in indices)
     if estimated*1.05 > shutil.disk_usage(destination).free:
-        raise OSError(f'Insufficient external space for immutable defect-handled preparation: {estimated/2**30:.2f} GiB needed')
-    print(f'Defect-handled preparation needs approximately {estimated/2**30:.2f} GiB on external storage', flush=True)
+        raise OSError(f'Insufficient external space for immutable defect-handled preparation: {format_size(estimated)} needed')
+    print(f'Defect-handled preparation needs approximately {format_size(estimated)} on external storage', flush=True)
     updated = dict(old, prepared_overlays=dict(old.get('prepared_overlays', {})), defect_detection=summary)
     summary['per_frame'] = {}
-    for index in indices:
+    # Budget the mapped output, native input and band scratch independently
+    # of the full-frame candidate scan. Limit concurrent writes on external disks.
+    pixels = int(np.prod(detector_shape[:2]))
+    channels = detector_shape[2] if len(detector_shape) == 3 else 1
+    task_bytes = max(frames[i].data.nbytes for i in indices) + pixels*(16 + 16*channels) + (256 << 20)
+    preparation_workers = workers_for('defect preparation', len(indices), task_bytes, cap=3)
+
+    def prepare_frame(index):
         item = dict(old['recipe']['frames'][index], path=old['inputs'][index]['path'])
         frame = load_item(item, source)
         metadata = dict(frame.metadata, auto_defect_pixels_xy=summary['pixels_xy'], defect_policy=mode)
@@ -289,13 +315,17 @@ def build_profile(source, review, indices, destination, mode, *, apply_policy=Tr
         cached = CachedFrame(frame.data, metadata, frame.path, detector=True)
         folder = destination/f'prepared_{index:03d}'
         prepared = cache_prepared(cached, masters.get('bias', [None])[0], select_dark(cached, masters.get('dark', [])), masters.get('flat', [None])[0], folder, 96)
-        updated['prepared_overlays'][str(index)] = str(folder.resolve())
-        summary['per_frame'][str(index)] = dict(repaired_samples=int(prepared.auxiliary['repaired'].sum()),
+        counts = dict(repaired_samples=int(prepared.auxiliary['repaired'].sum()),
             detected_samples=int(prepared.auxiliary['detected_defects'].sum()),
             excluded_footprint_pixels=int(prepared.auxiliary['defective'].sum()))
         if mode == 'aesthetic':
-            summary['per_frame'][str(index)]['qualified_samples'] = len(metadata['repair_defects_xy'])
-        release_pages(prepared)
+            counts['qualified_samples'] = len(metadata['repair_defects_xy'])
+        # cache_prepared already flushed the maps. Only return small records.
+        return index, str(folder.resolve()), counts
+
+    for index, folder, counts in ordered_map(prepare_frame, indices, preparation_workers):
+        updated['prepared_overlays'][str(index)] = folder
+        summary['per_frame'][str(index)] = counts
         print(f'Prepared defect-handled frame {index}', flush=True)
     # Calibration masters stay in the verified original preparation directory.
     updated['preparation_directory'] = str(Path(old.get('preparation_directory', source/'work')).resolve())

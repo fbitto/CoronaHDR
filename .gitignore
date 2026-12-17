@@ -37,5 +37,6 @@ cache/
 !/docs/images/seams.png
 !/docs/images/limb-seam.png
 /scripts/*
+!/scripts/benchmark_resources.py
 !/scripts/preview_limb_clipping.py
 !/scripts/audit_limb_patch.py

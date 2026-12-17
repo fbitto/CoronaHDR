@@ -3,6 +3,7 @@ import zlib
 
 import numpy as np
 
+from .profiling import operation
 from ._ael_filters.filterbank import make_filter
 from ._ael_filters.geometry import EclipseGeometry
 from .work_paths import job_records
@@ -310,6 +311,7 @@ def outer_contrast(image, coverage, context, exclusion=None):
     return layer
 
 
+@operation('Preview filter layers')
 def image_filter_layers(image, context, max_side=None, *, diagnostics=None, mask_only=False):
     """Calculate layers at native size, or a reduced size for responsive inspection."""
     import cv2

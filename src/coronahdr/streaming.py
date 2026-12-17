@@ -2,6 +2,7 @@
 from dataclasses import dataclass, field
 import json
 from pathlib import Path
+from .profiling import operation
 from .performance import integration_rows, peak_memory
 import platform
 import importlib.metadata
@@ -133,6 +134,7 @@ def tiled_flat(flat, bias, dark, directory, rows):
         flat_corrections=steps), flat.provenance)
 
 
+@operation('Prepare frame')
 def cache_prepared(frame, bias, dark, flat, directory, rows):
     directory.mkdir()
     shape = (*frame.data.shape[:2], 3) if frame.metadata['state'] == 'linear_cfa' else frame.data.shape
@@ -186,6 +188,7 @@ def cache_prepared(frame, bias, dark, flat, directory, rows):
     return CachedFrame(data, metadata, frame.path, auxiliaries)
 
 
+@operation('Build registration image')
 def registration_auxiliary(frame, factor, roi=None):
     height, width = frame.data.shape[:2]
     x, y, width, height = roi or [0, 0, width, height]
@@ -260,6 +263,7 @@ def _band_sampler(source_shape, delta, start, end, width, order=1):
     np.subtract(yy, y0, out=coordinates[0])
     np.subtract(xx, x0, out=coordinates[1])
 
+    @operation('Interpolate band')
     def sample(array):
         if array.shape[:2] != source_shape:
             raise ValueError('HDR source and auxiliary dimensions differ')
@@ -285,6 +289,7 @@ def _band_sampler(source_shape, delta, start, end, width, order=1):
     return sample
 
 
+@operation('Export map')
 def export_map(path, array, metadata, dtype='float32'):
     """Use FITS uint8 for masks and float32 for scientific samples/weights."""
     if dtype == 'float32':
@@ -366,6 +371,7 @@ def _aligned_inputs(frames, shifts, origin, start, end, width, share_entry, limb
             yield frame, masks, w, _band_sampler(frame.data.shape[:2], delta, start, end, width)
 
 
+@operation('Write FITS bands')
 def _write_map_band(path, key, array, shape, start, wide=False):
     """Append contiguous FITS rows, keeping file handle count independent of frame count."""
     dtype = np.dtype('>f4' if key == 'weight' else '>i4' if wide else 'u1')
@@ -378,7 +384,13 @@ def _write_map_band(path, key, array, shape, start, wide=False):
             header = fits.PrimaryHDU(np.empty((1, 1), dtype=dtype), header).header
             header['NAXIS1'], header['NAXIS2'] = shape[1], shape[0]
             stream.write(header.tostring().encode('ascii'))
-        stream.write(np.ascontiguousarray(array, dtype=dtype))
+        # A hole reads back as zeros on sparse-capable filesystems. Restrict
+        # this to integer masks so floating-point signed zeros stay exact.
+        if key != 'weight' and not array.any():
+            stream.truncate(stream.tell() + array.size*dtype.itemsize)
+            stream.seek(0, 2)
+        else:
+            stream.write(np.ascontiguousarray(array, dtype=dtype))
         if start + len(array) == shape[0]:
             stream.write(bytes(-(shape[0]*shape[1]*dtype.itemsize) % 2880))
 
@@ -419,7 +431,9 @@ def accumulate_tiled(frames, shifts, origin, shape, output, work, rows, radiance
                 values = radiance_correction(index, values, start, end)
                 if values.shape != (end-start, shape[1], *channels) or not np.isfinite(values).all():
                     raise ValueError('Radiance correction returned invalid samples or shape')
-            return frame, masks, w, np.nan_to_num(values, copy=radiance_correction is not None)
+            else:
+                np.nan_to_num(values, copy=False)
+            return frame, masks, w, values
 
         def independent(index):
             aligned = _aligned_inputs([frames[index]], [shifts[index]], origin, start, end, shape[1], False, None)
@@ -513,25 +527,40 @@ def prepare_disk_inputs(recipe, base, work, rows):
         release_pages(flat)
     frames = []
     original_inputs = []
-    for index, item in enumerate(recipe['frames']):
+    def read_light(index, item):
         source = load_item(item, base)
         if calibration and not isinstance(source, SensorFrame):
             source = SensorFrame(source.data, dict(source.metadata, role='light'), source.path)
         original_inputs.append(dict(path=str(source.path), metadata=source.metadata))
-        cached = cache_input(source, work/f'input_light_{index:03d}')
-        del source
+        return index, cache_input(source, work/f'input_light_{index:03d}')
+
+    def prepare_light_frame(pair):
+        index, cached = pair
         if cached.detector:
             dark = select_dark(cached, masters.get('dark', []))
         else:
             dark = None
         prepared = cache_prepared(cached, bias, dark, flat, work/f'prepared_{index:03d}', rows)
-        frames.append(prepared)
         release_pages(prepared)
-        release_pages(cached)
-        for group in masters.values():
-            for master in group:
-                release_pages(master)
+        return prepared
+
+    # Keep decoder cache access on its owning thread. The calibration maps are
+    # read-only and must stay open until every band worker has finished.
+    from .performance import workers_for, ordered_map
+    lights = (read_light(i, item) for i, item in enumerate(recipe['frames']))
+    first = next(lights)
+    pixels = int(np.prod(first[1].data.shape[:2]))
+    task_bytes = pixels*64 + (256 << 20)
+    workers = workers_for('light preparation', len(recipe['frames']), task_bytes, cap=2)
+    from itertools import chain
+    inputs = chain([first], lights)
+    del first
+    for index, prepared in enumerate(ordered_map(prepare_light_frame, inputs, workers)):
+        frames.append(prepared)
         print(f'Prepared full field {index+1}/{len(recipe["frames"])}: {prepared.path.name}', flush=True)
+    for group in masters.values():
+        for master in group:
+            release_pages(master)
     return frames, original_inputs, masters
 
 

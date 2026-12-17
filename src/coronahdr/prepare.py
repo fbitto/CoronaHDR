@@ -1,21 +1,26 @@
 """Calibrate first, demosaic second; geometry is handled later by registration."""
 import numpy as np
 from scipy.ndimage import convolve, maximum_filter, minimum_filter
+from .profiling import operation
 from .calibration import calibrate, level_map, sample_defective
 from .sensor import phase_map
 from .model import Frame
 
 
+@operation('Bayer demosaic')
 def demosaic_linear(data, metadata):
     """Bilinear camera RGB, no white balance/color matrix/gamma/clipping."""
     if metadata['state'] != 'linear_cfa' or data.ndim != 2:
         raise ValueError('Linear demosaicing requires a calibrated Bayer mosaic')
-    labels = phase_map(data.shape, metadata)
+    labels = phase_map((2, 2), metadata)
+    height, width = data.shape
+    finite = np.isfinite(data)
     kernel = np.array([[1, 2, 1], [2, 4, 2], [1, 2, 1]], dtype=float)
     rgb = np.empty((*data.shape, 3))
     for index, color in enumerate(('R', 'G', 'B')):
-        selected = np.char.startswith(labels, color)
-        samples = np.where(selected & np.isfinite(data), data, 0.)
+        tile = np.char.startswith(labels, color)
+        selected = np.tile(tile, ((height+1)//2, (width+1)//2))[:height, :width]
+        samples = np.where(selected & finite, data, 0.)
         denominator = convolve(selected.astype(float), kernel, mode='constant')
         channel = np.divide(convolve(samples, kernel, mode='constant'), denominator,
                             out=np.full(data.shape, np.nan), where=denominator > 0)
@@ -32,9 +37,9 @@ def prepare_light(frame, bias=None, dark=None, flat=None):
     saturation = frame.data >= white
     defective = sample_defective(frame)
     coverage = np.ones(data.shape[:2], bool)
-    y, x = np.indices(data.shape[:2])
     lunar = np.zeros(coverage.shape, bool)
     if original['lunar_disk'] is not None:
+        y, x = np.ogrid[:data.shape[0], :data.shape[1]]
         cx, cy, radius = original['lunar_disk']
         lunar = (x-cx)**2+(y-cy)**2 <= (radius+original.get('limb_margin_px', 4))**2
     headroom_range = white if original['black_subtracted'] else white-black

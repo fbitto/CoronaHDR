@@ -12,6 +12,7 @@ import tifffile
 from astropy.io import fits
 from scipy import ndimage
 
+from .profiling import operation
 from .desktop_previews import hdr_display
 
 
@@ -68,6 +69,7 @@ def analyze(path, crop=None):
     return counts
 
 
+@operation('Stretched export')
 def export(path, destination, levels, gains, repair, identity, filter_config=None, crop=None):
     path, destination = Path(path), Path(destination)
     if filter_config:

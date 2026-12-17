@@ -8,6 +8,7 @@ import sys
 
 import numpy as np
 
+from .profiling import operation
 from coronahdr.aesthetic import apply_match, feather_reliability, fit_green_gain
 from coronahdr.empirical import fit_empirical_match
 from coronahdr.io import write_image
@@ -71,6 +72,7 @@ def recovery_errors(reference, corrected, mask, *, center_yx=None):
     return dict(matched_error=error(held), matched_regional_error=max(regions), samples=int(held.sum()))
 
 
+@operation('Match radiometry')
 def match_frame(frames, i, pose, ref, reference, reference_mask, *, validate=False):
     image, mask = matching_image(frames[i], i)
     h, w = frames[i].data.shape[:2]

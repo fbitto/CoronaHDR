@@ -201,3 +201,25 @@ def test_refinement_preserves_selection_and_seeds_each_fit(tmp_path, monkeypatch
         assert review['matrices_yx'][str(i)] == seeds[str(i)]
     assert review['matrices_yx']['4'] != seeds['4']
     assert all(review['rotation_refinement'][str(i)]['reason'] for i in range(1,4))
+
+    # Keep two rotated anchors and exercise both cache hits and low-memory misses.
+    from coronahdr import stack_refinement
+    reads = []
+    def measured_auxiliary(frame, factor, roi):
+        if factor == 2:
+            reads.append(int(frame.data[0, 0]))
+        return SimpleNamespace(data=frame.data)
+    monkeypatch.setattr(module, 'registration_auxiliary', measured_auxiliary)
+    monkeypatch.setattr(module, 'check_rigid_agreement', lambda *args: dict(passed=True))
+    monkeypatch.setattr(stack_refinement, 'aligned_feature', lambda frame, *args: int(frame.data[0, 0]))
+    monkeypatch.setattr(stack_refinement, 'template', lambda *args: 1)
+    monkeypatch.setattr(stack_refinement, 'propose', lambda *args: args[5])
+    results = []
+    for memory in (0, 8 << 30):
+        reads.clear()
+        monkeypatch.setattr(module, 'available_memory', lambda: memory)
+        path = write_review(tmp_path, tmp_path/f'pass3-{memory}.json', translations=original,
+                            settings=RotationSettings(passes=3))
+        results.append(json.loads(path.read_text()))
+        assert len(reads) == (5 if memory else 9)
+    assert results[0] == results[1]

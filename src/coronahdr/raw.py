@@ -8,6 +8,7 @@ import struct
 import numpy as np
 import rawpy
 import tifffile
+from .profiling import operation
 from .sensor import BAYER_PATTERNS, PHASES, phase_tile
 
 RAW_EXTENSIONS = {'.cr2', '.cr3', '.nef', '.nrw', '.arw', '.dng', '.raf', '.orf', '.rw2', '.pef', '.srw', '.raw'}
@@ -97,6 +98,7 @@ def camera_exif(path):
                     raw_exif_status=f'RAW EXIF unavailable: {error}; explicit metadata is required')
 
 
+@operation('RAW decoding')
 def decode_raw(path):
     try:
         with rawpy.imread(str(path)) as raw:

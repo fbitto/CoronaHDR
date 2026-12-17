@@ -1,5 +1,6 @@
 """Inspection-only display and nonlinear export of an HDR master."""
 import json
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -9,23 +10,49 @@ from PySide6.QtCore import QObject, QPoint, QRect, QRunnable, QThreadPool, Qt, S
 from PySide6.QtGui import QColor, QImage, QPainter, QPen
 from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QGridLayout, QHBoxLayout, QLabel, QPushButton, QScrollArea,
                                QFileDialog, QProgressBar, QSlider, QVBoxLayout, QWidget, QDialog, QDialogButtonBox, QDoubleSpinBox, QFormLayout, QSpinBox, QToolButton, QSizePolicy)
+from .profiling import operation
 from .desktop_style import label_tooltips, scroll_tooltips
 from .desktop_paths import ask_choice
 
 
+@operation('Display stretch')
 def hdr_display(data, high, gains, levels):
     """Apply the same inspection-only tone curve to preview and export samples."""
     valid = np.isfinite(data).all(axis=-1)
-    values = np.where(valid[..., None], np.maximum(data, 0.), 0.)
+    values = np.maximum(data, 0., dtype=np.float64)
+    values[~valid] = 0.
     exposure = 2.**levels['exposure']
-    values = np.arcsinh(values*np.asarray(gains)*exposure/(high/100))/np.arcsinh(100.)
-    values = np.clip((values-levels['black'])/(levels['white']-levels['black']), 0., 1.)
-    values = values**(np.log(.5)/np.log(levels['midtones']))
+    values *= np.asarray(gains)
+    values *= exposure
+    values /= high/100
+    np.arcsinh(values, out=values)
+    values /= np.arcsinh(100.)
+    values -= levels['black']
+    values /= levels['white']-levels['black']
+    np.clip(values, 0., 1., out=values)
+    values **= np.log(.5)/np.log(levels['midtones'])
     luminance = values @ np.array([.299, .587, .114])
-    values = luminance[..., None] + levels['saturation']*(values-luminance[..., None])
-    return np.clip(values, 0., 1.), valid
+    values -= luminance[..., None]
+    values *= levels['saturation']
+    values += luminance[..., None]
+    return np.clip(values, 0., 1., out=values), valid
 
 
+def _write_rgb(target, display, valid):
+    target[:] = np.rint(np.clip(display, 0, 1)*255).astype(np.uint8)
+    target[~valid] = 48
+
+
+def _rgb_buffer(width, height):
+    """Write directly into Qt-owned storage, including padding on odd widths."""
+    image = QImage(width, height, QImage.Format.Format_RGB888)
+    if image.isNull():
+        raise MemoryError('Insufficient memory for the native preview')
+    return image, np.ndarray((height, width, 3), dtype=np.uint8, buffer=image.bits(),
+                             strides=(image.bytesPerLine(), 3, 1))
+
+
+@operation('Preview render')
 def render_preview(path, stretch=0, gains=None, levels=None, filter_config=None, *, diagnostics=None, mask_only=False):
     """Render native samples without modifying the FITS/TIFF source."""
     path = Path(path)
@@ -97,7 +124,9 @@ def render_preview(path, stretch=0, gains=None, levels=None, filter_config=None,
             from .corona_filters import image_filter_layers
             filter_data = image_filter_layers(array, filter_config, max_side=1000,
                                               diagnostics=diagnostics, mask_only=mask_only)
-        rgb = np.empty((height, width, 3), dtype=np.uint8)
+        image, rgb = _rgb_buffer(width, height)
+        if filter_data and diagnostics is not None and not mask_only:
+            diagnostics['unfiltered'], plain_rgb = _rgb_buffer(width, height)
         for start in range(0, height, 128):
             data = np.asarray(array[start:start+128], dtype=np.float64)
             if data.ndim == 2:
@@ -111,16 +140,35 @@ def render_preview(path, stretch=0, gains=None, levels=None, filter_config=None,
                 from .corona_filters import blend_layers, lunar_blend_transition
                 mask, layers = filter_data
                 rows = slice(start, start+len(data))
+                if diagnostics is not None and not mask_only:
+                    _write_rgb(plain_rgb[rows], display, valid)
                 transition = lunar_blend_transition(filter_config, valid.shape, (start, 0))
                 display = blend_layers(display, mask[rows] & valid, [(a[rows], mode, opacity) for a, mode, opacity in layers], filter_config['strength'], transition)
-            rgb[start:start+len(data)] = np.rint(np.clip(display, 0, 1)*255).astype(np.uint8)
-            rgb[start:start+len(data)][~valid] = 48
-        image = QImage(rgb.data, width, height, rgb.strides[0], QImage.Format.Format_RGB888).copy()
+            _write_rgb(rgb[start:start+len(data)], display, valid)
         geometry = (tuple(metadata['origin_reference_yx']), metadata['reference']) if 'origin_reference_yx' in metadata and 'reference' in metadata else None
         return image, (height, width), geometry, derived
     finally:
         if hdus is not None:
             hdus.close()
+
+
+def _file_identity(path):
+    try:
+        stat = Path(path).stat()
+        return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
+    except OSError:
+        return None
+
+
+@dataclass(eq=False)
+class _Comparison:
+    context: dict
+    levels: dict
+    gains: list | None
+    strength: int
+    outer: bool
+    filtered: QImage
+    plain: QImage
 
 
 class PreviewSignals(QObject):
@@ -136,11 +184,7 @@ class PreviewTask(QRunnable):
         self.filter_config = filter_config
         self.mask_only = mask_only
         self.filter_diagnostics = {}
-        try:
-            stat = Path(path).stat()
-            self.file_identity = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
-        except OSError:
-            self.file_identity = None
+        self.file_identity = _file_identity(path)
         self.signals = PreviewSignals()
 
     def run(self):
@@ -287,6 +331,7 @@ class HDRPreview(QWidget):
         super().__init__(parent)
         self.paths = {'corona': None}
         self.images, self.geometry, self.tasks = {}, {}, set()
+        self.comparison = None
         self.generations = {'corona': 0}
         self.gains = None
         self.neutral_error = None
@@ -377,6 +422,7 @@ class HDRPreview(QWidget):
         self.filter_checkbox.setFixedWidth(label_width)
         filter_row.addWidget(self.filter_checkbox)
         self.filter_strength = QSlider(Qt.Orientation.Horizontal)
+        self.filter_strength.setTracking(False)
         self.filter_strength.setRange(0, 100)
         self.filter_strength.setValue(100)
         self.filter_strength.setToolTip('Blend the combined filters into the preview and nonlinear export. Set to 0% to compare with the unfiltered stretch or 100% for the full effect.')
@@ -392,7 +438,7 @@ class HDRPreview(QWidget):
         self.unfiltered = QCheckBox('Show unfiltered preview')
         self.unfiltered.setToolTip('Temporarily hide filters at any zoom. Stretch and color stay the same. To save an unfiltered image, turn off AEL corona filters.')
         self.unfiltered.setEnabled(False)
-        self.unfiltered.toggled.connect(lambda _: self.refresh())
+        self.unfiltered.toggled.connect(self.compare_preview)
         filter_layout.addWidget(self.unfiltered)
         self.outer_corona = QCheckBox('Outer corona')
         self.outer_corona.setToolTip('Enable AEL corona filters first. This optional layer increases broad contrast beyond two solar radii. Toggle it at any zoom to check for stronger sky gradients or dark edges around streamers.')
@@ -422,6 +468,7 @@ class HDRPreview(QWidget):
             self.adjustment_labels['exposure'] = stretch_label
             row.addWidget(stretch_label)
             slider = QSlider(Qt.Orientation.Horizontal)
+            slider.setTracking(False)
             slider.setRange(-50, 50)
             slider.setValue(0)
             slider.setToolTip('Adjust exposure before the display stretch. Each +1 EV doubles the input brightness. This affects the preview and nonlinear export only.')
@@ -446,6 +493,7 @@ class HDRPreview(QWidget):
                 self.adjustment_labels[key] = level_label
                 level_row.addWidget(level_label)
                 level = QSlider(Qt.Orientation.Horizontal)
+                level.setTracking(False)
                 level.setRange(minimum, maximum)
                 level.setValue(value)
                 detail = {'black': 'Raise the black point to darken the background. Values below it clip to black, which can hide faint corona.',
@@ -586,6 +634,7 @@ class HDRPreview(QWidget):
         for field in self.crop_fields.values():
             field.setEnabled(False)
         self.paths[role] = Path(path) if path else None
+        self.comparison = None
         self.generations[role] += 1
         self.images.pop(role, None)
         self.export_button.setEnabled(False)
@@ -603,13 +652,33 @@ class HDRPreview(QWidget):
         self.titles[role].setToolTip(str(path))
         self.render(role)
 
+    def compare_preview(self):
+        if not self.filter_checkbox.isChecked():
+            return
+        # A current filtered worker will deliver both views. Keep its generation.
+        if any(task.filter_config and not task.mask_only and
+               task.generation == self.generations[task.role] for task in self.tasks):
+            return
+        self.refresh()
+
     def render(self, role):
         path = self.paths.get(role)
         if not path:
             return
+        gains = self.gains if self.neutral.isChecked() else None
+        pair = self.comparison
+        if pair and self.filter_checkbox.isChecked() and self.preview_identity:
+            filters_match = (pair.strength == self.filter_strength.value()
+                             and pair.outer == self.outer_corona.isChecked())
+            if ((self.unfiltered.isChecked() or filters_match) and pair.context is self.filter_context
+                    and pair.levels == self.levels() and pair.gains == gains
+                    and _file_identity(path) == self.preview_identity):
+                self.images[role] = pair.plain if self.unfiltered.isChecked() else pair.filtered
+                self.update_views()
+                return
+        self.comparison = None
         self.export_button.setEnabled(False)
         self.generations[role] += 1
-        gains = self.gains if self.neutral.isChecked() else None
         if any(task.role == role for task in self.tasks):
             return
         mask_only = self.unfiltered.isChecked()
@@ -1026,6 +1095,12 @@ class HDRPreview(QWidget):
             return
         image, shape, geometry, gains = result
         self.filter_diagnostics = task.filter_diagnostics
+        plain = self.filter_diagnostics.pop('unfiltered', None)
+        if plain is not None:
+            self.comparison = _Comparison(self.filter_context, task.levels, task.gains,
+                                          self.filter_strength.value(), self.outer_corona.isChecked(), image, plain)
+            if self.unfiltered.isChecked():
+                image = plain
         self.show_prominence_mask.setEnabled('overlay' in self.filter_diagnostics)
         warnings = self.filter_diagnostics.get('warnings', ())
         self.mask_warnings.setText('\n'.join(warnings))
@@ -1048,6 +1123,7 @@ class HDRPreview(QWidget):
                     self.render('corona')
         self.update_views()
 
+    @operation('Zoom')
     def set_zoom(self, value):
         self.zoom = value
         self.zoom_buttons[value].setChecked(True)

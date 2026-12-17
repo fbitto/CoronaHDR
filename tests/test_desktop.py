@@ -1548,7 +1548,7 @@ def test_about_window_shows_credits_and_project_links(app):
     assert [None if a.isSeparator() else a.text() for a in window.more_button.menu().actions()] == [
         'Resume or revise a stack…', None,
         'Replay saved frame alignment…', 'Show lunar coverage of last stack', 'Inspect exposure seams…',
-        None, 'Clean up temporary data…', None, 'About CoronaHDR']
+        None, 'Performance', 'Clean up temporary data…', None, 'About CoronaHDR']
     window.about_button.click()
     app.processEvents()
     dialog = next(child for child in window.findChildren(QDialog) if child.windowTitle() == 'About CoronaHDR')
@@ -2115,3 +2115,72 @@ def test_new_stack_visual_defaults_and_scientific_switch(app):
     assert not dialog.highlight_recovery.isChecked()
     assert dialog.alignment.currentData() == 'conservative'
     dialog.close()
+
+
+def test_storage_watch_recovers_and_honors_cancel(app, tmp_path):
+    class Worker:
+        chunks = iter([b'CORONAHDR_STORAGE Saving 3 12\n', b'CORONAHDR_STO',
+                       b'RAGE Verifying 8 16\n', b'CORONAHDR_STORAGE Saving 8 16\n'])
+        def readAllStandardOutput(self):
+            return next(self.chunks)
+    window = CoronaWindow()
+    window.job_path = tmp_path/'job.json'
+    window.process = Worker()
+    window.read_process()
+    assert window.storage_watch.isActive() and window.progress.value() == 25
+    assert not (tmp_path/'process.log').exists()
+    window.storage_delayed()
+    assert '60 seconds' in window.status.text()
+    window.read_process()
+    window.read_process()
+    assert 'Verifying' in window.status.text() and window.progress.value() == 50
+    window.cancel_requested = True
+    window.storage_watch.stop()
+    window.read_process()
+    assert not window.storage_watch.isActive()
+    window.process = None
+    window.close()
+
+
+def test_performance_bar_tracks_worker_and_resets_rates(app, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from PySide6.QtCore import QProcessEnvironment
+    from coronahdr import desktop_performance as module
+    window = CoronaWindow()
+    bar = window.performance
+    next(a for a in bar.choices.actions() if a.data() == 'balanced').setChecked(True)
+    bar.record.setChecked(True)
+    env = QProcessEnvironment()
+    proc = SimpleNamespace(processId=lambda: 123)
+    bar.start(proc, env, tmp_path/'job.json')
+    assert env.value('CORONAHDR_PERFORMANCE') == 'balanced'
+    assert env.value('CORONAHDR_PROFILE') == '1'
+    assert bar.report == tmp_path/'performance.html'
+    assert not bar.record.isEnabled() and not bar.choices.isEnabled()
+    now = [0.]
+    monkeypatch.setattr(module, 'time', SimpleNamespace(monotonic=lambda: now[0]))
+    monkeypatch.setattr(module, 'process_sample', lambda pid: (2.5*now[0], 3 << 30))
+    bar.frame('Rotation')
+    bar.refresh()
+    now[0] = 2.
+    bar.frame('Rotation')
+    bar.refresh()
+    assert '250%' in bar.text() and '3.00 GiB' in bar.text() and '30.0 frames/min' in bar.text()
+    bar.advance('Integrate', 100, 'rows')
+    bar.refresh()
+    assert 'Speed —' in bar.text()
+    now[0] += 1
+    bar.advance('Integrate', 200, 'rows')
+    bar.refresh()
+    assert '100 rows/s' in bar.text()
+    bar.advance('Saving', 0, 'bytes')
+    now[0] += 1
+    bar.advance('Saving', 1024**2, 'bytes')
+    bar.refresh()
+    assert '1.00 MiB/s' in bar.text()
+    now[0] += 16
+    bar.refresh()
+    assert 'Speed —' in bar.text()
+    bar.stop()
+    assert bar.isHidden() and not bar.timer.isActive() and bar.choices.isEnabled()
+    window.close()

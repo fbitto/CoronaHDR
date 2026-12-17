@@ -29,15 +29,16 @@ def phase_map(shape, metadata):
 
 
 def level_map(frame, key):
+    """Return detector levels for reading without materializing constant planes."""
     value = np.asarray(frame.metadata[key], dtype=float)
     if value.ndim == 0:
-        return np.full(frame.data.shape, value)
+        return np.broadcast_to(value, frame.data.shape)
     if frame.metadata['state'] == 'linear_cfa':
         labels = phase_tile(frame.metadata['cfa_pattern'], frame.metadata['active_area_xywh'][:2])
         tile = np.array([value[PHASES.index(phase)] for phase in labels.flat]).reshape(2, 2)
         height, width = frame.data.shape
         return np.tile(tile, ((height+1)//2, (width+1)//2))[:height, :width]
-    return np.broadcast_to(value, frame.data.shape).copy()
+    return np.broadcast_to(value, frame.data.shape)
 
 
 @dataclass

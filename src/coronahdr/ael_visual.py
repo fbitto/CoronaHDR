@@ -12,7 +12,7 @@ from .iterative_registration import RotationSettings
 from .decisions import review_frames
 from .registration import valid_mask
 from .rigid import apply_points, control_points, lower_matrix, matrix_distance, measure_rigid
-from .performance import detector_workers
+from .performance import available_memory, workers_for, ordered_map
 from .streaming import load_cached_run, registration_auxiliary, release_pages
 
 
@@ -84,7 +84,8 @@ def write_review(source, output, *, indices=None, settings=RotationSettings(), t
     check_reference = auxiliary(ref, check_factor)
     swap = np.array([[0.,1.,0.],[1.,0.,0.],[0.,0.,1.]])
     poses, metrics, edges, rejected, candidates = {}, {}, [], [], {}
-    workers = detector_workers(reference.data.shape, len(requested))
+    workers = workers_for('visual registration', len(requested),
+                          reference.data.size*128 + (256 << 20), cap=3)
     print(f'Visual registration workers: {workers}', flush=True)
     def pose(xy):
         affine = np.vstack([xy,[0.,0.,1.]])
@@ -142,11 +143,22 @@ def write_review(source, output, *, indices=None, settings=RotationSettings(), t
         if any(recovery.get(str(i), {}).get('qualified') for i in requested):
             rgb, rgb_mask = matching_image(frames[ref], ref)
 
+        features = {}
+        cache_indices = set()
+        if settings.passes == 3:
+            from .stack_refinement import aligned_feature, propose, template
+            disk = moon(ref)
+            origin = np.asarray(disk['xy'][::-1], dtype=int)-400
+            # Each aligned 800² feature is float32 with a one-byte support mask.
+            budget = min(128 << 20, (available_memory() or 0)//32)
+            cache_indices = set(requested[:budget//(800*800*5)])
+
         def refine(index):
             seed = translations['matrices_yx'][str(index)]
             decision = dict(translation_yx=seed, status='translation_fallback')
             if index == ref:
-                return seed, dict(decision, status='reference')
+                return seed, dict(decision, status='reference'), None
+            moving = None
             try:
                 moving = auxiliary(index)
                 _, quality = register(reference.data, moving.data, moon(ref), None,
@@ -170,36 +182,49 @@ def write_review(source, output, *, indices=None, settings=RotationSettings(), t
                     _, diagnostic = match_frame(frames, index, matrix, ref, rgb, rgb_mask, validate=True)
                     if not passes_recovery(diagnostic):
                         raise ValueError('Rotation failed aesthetic recovery checks')
-                return matrix.tolist(), dict(decision, status='rotated')
+                solution = matrix.tolist()
+                decision['status'] = 'rotated'
             except (ValueError, cv2.error, np.linalg.LinAlgError, FloatingPointError) as error:
-                return seed, dict(decision, reason=str(error))
+                solution = seed
+                decision['reason'] = str(error)
+            cached = None
+            if moving is not None and index in cache_indices:
+                try:
+                    cached = aligned_feature(moving, solution, roi, origin)
+                except (ValueError, cv2.error, np.linalg.LinAlgError, FloatingPointError):
+                    # Preserve the normal third-pass error handling on a cache miss.
+                    pass
+            return solution, decision, cached
 
         decisions = {}
-        with ThreadPoolExecutor(max_workers=workers) as executor:
-            for index, (matrix, decision) in zip(requested, executor.map(refine, requested)):
-                key = str(index)
-                poses[key] = matrix
-                decisions[key] = decision
-                metrics[key] = dict(translations.get('metrics', {}).get(key, {}), matrix_yx=matrix)
-                print(f'Frame {index}: {decision["status"]} {decision.get("reason", "")}', flush=True)
+        for index, (matrix, decision, cached) in zip(requested, ordered_map(refine, requested, workers)):
+            if cached is not None:
+                features[index] = cached
+            key = str(index)
+            poses[key] = matrix
+            decisions[key] = decision
+            metrics[key] = dict(translations.get('metrics', {}).get(key, {}), matrix_yx=matrix)
+            print(f'Frame {index}: {decision["status"]} {decision.get("reason", "")}', flush=True)
         if settings.passes == 3:
-            from .stack_refinement import aligned_feature, propose, template
+            def feature_for(index):
+                if index in features:
+                    return features[index]
+                return aligned_feature(auxiliary(index), poses[str(index)], roi, origin)
+
             # Freeze contributors before changing any pose. Bound memory on long sequences.
             trusted = [i for i in requested if decisions[str(i)]['status'] == 'rotated']
             anchors = {}
             if trusted:
-                disk = moon(ref)
-                origin = np.asarray(disk['xy'][::-1], dtype=int)-400
                 anchors[ref] = aligned_feature(reference, poses[str(ref)], roi, origin)
             for i in sorted(trusted, key=lambda i: decisions[str(i)]['correlation_gain'], reverse=True)[:11]:
-                anchors[i] = aligned_feature(auxiliary(i), poses[str(i)], roi, origin)
+                anchors[i] = feature_for(i)
             print(f'Stack refinement with {len(anchors)} verified contributors', flush=True)
             shared_target = template(anchors, None) if len(anchors) >= 3 else None
-            for index in requested:
-                if index == ref:
-                    continue
+            # Every proposal reads frozen anchors and owns one frame. Commit
+            # decisions in input order after the independent checks complete.
+            def stack_candidate(index):
                 key = str(index)
-                decision = decisions[key]
+                decision = dict(decisions[key])
                 record = decision['stack_pass'] = dict(selected=False, previous_status=decision['status'],
                     previous_matrix_yx=poses[key], contributors=[i for i in anchors if i != index])
                 try:
@@ -208,7 +233,7 @@ def write_review(source, output, *, indices=None, settings=RotationSettings(), t
                     target = template(anchors, index) if index in anchors else shared_target
                     current = anchors.get(index)
                     if current is None:
-                        current = aligned_feature(auxiliary(index), poses[key], roi, origin)
+                        current = feature_for(index)
                     candidate = propose(current, target, anchors[ref], disk, origin, np.asarray(poses[key]),
                                         roi, settings.max_angle, record)
                     check = check_rigid_agreement(check_reference, auxiliary(index, check_factor),
@@ -220,13 +245,22 @@ def write_review(source, output, *, indices=None, settings=RotationSettings(), t
                         _, diagnostic = match_frame(frames, index, candidate, ref, rgb, rgb_mask, validate=True)
                         if not passes_recovery(diagnostic):
                             raise ValueError('Stack refinement failed aesthetic recovery checks')
-                    poses[key] = metrics[key]['matrix_yx'] = candidate.tolist()
+                    record['selected_matrix_yx'] = candidate.tolist()
                     record['selected'] = True
                     decision['status'] = 'rotated'
                     if 'reason' in decision:
                         record['previous_reason'] = decision.pop('reason')
                 except (ValueError, cv2.error, np.linalg.LinAlgError, FloatingPointError) as error:
                     record['reason'] = str(error)
+                return decision
+
+            others = [i for i in requested if i != ref]
+            for index, decision in zip(others, ordered_map(stack_candidate, others, workers)):
+                key = str(index)
+                decisions[key] = decision
+                record = decision['stack_pass']
+                if record['selected']:
+                    poses[key] = metrics[key]['matrix_yx'] = record.pop('selected_matrix_yx')
                 print(f'Stack pass {index}: {record.get("reason", "accepted")}', flush=True)
 
         review = dict(translations, matrices_yx=poses, metrics=metrics, rotation_refinement=decisions,
