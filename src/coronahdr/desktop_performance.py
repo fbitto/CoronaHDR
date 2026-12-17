@@ -16,7 +16,7 @@ class PerformanceBar(QLabel):
         self.setWordWrap(True)
         self.setStyleSheet('background:#161c22; color:#87dbed; padding:7px; border-radius:6px;')
         self.setToolTip('Stack process only. CPU counts 100% per core. RAM is current resident memory. '
-                        'Speed uses progress updates from the current operation.')
+                        'Speed follows the current operation. A dash means there is no recent reading.')
         self.hide()
         self.timer = QTimer(self)
         self.timer.setInterval(1000)
@@ -33,7 +33,7 @@ class PerformanceBar(QLabel):
         for key, tip in PRESETS.items():
             action = self.menu.addAction(key.title())
             action.setData(key)
-            action.setToolTip(tip)
+            action.setToolTip(tip + ' Saved on this computer for new and resumed stacks.')
             action.setCheckable(True)
             self.choices.addAction(action)
             action.setChecked(key == (saved if saved in PRESETS else 'automatic'))
@@ -42,7 +42,7 @@ class PerformanceBar(QLabel):
         self.record = self.menu.addAction('Record performance report')
         self.record.setCheckable(True)
         self.record.setChecked(os.environ.get('CORONAHDR_PROFILE') == '1')
-        self.record.setToolTip('Save an offline timeline, CSV and JSON in each temporary job folder this session.')
+        self.record.setToolTip('Save HTML, CSV and JSON in each temporary job folder this session. Copy them before cleanup.')
         self.open_action = self.menu.addAction('Open performance report…')
         self.open_action.setToolTip('Select a performance.html report. Starts in the last recorded job folder.')
         self.open_action.triggered.connect(self.open_report)

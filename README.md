@@ -6,6 +6,8 @@ CoronaHDR is a desktop application for creating linear HDR masters from brackete
 
 **Start here** · [Desktop tutorial](#desktop-tutorial) · [Which frames should I include?](#review-frame-alignment) · [What does this warning mean?](#warnings-and-decisions) · [If processing stops](#if-processing-stops)
 
+> This README follows `main`. The [Performance menu and live readings](#measuring-speed-and-memory) are available from source and are absent from the v0.3.0 downloads.
+
 **Author:** Francisco Bitto
 
 **Contributor:** OpenAI Codex assisted with implementation, testing, documentation and release preparation.
@@ -137,7 +139,7 @@ The three **Save** options write intermediate float32 TIFFs and masks in tempora
 
 ### Choose the reference
 
-Leave **Choose from ranked reference frames after preparation** off to use the usual median-exposure frame. To compare candidates, enable it under **Alignment**, then click **Process folders**. The app pauses after preparing the images. The left menu starts with the highest score. Compare it with the automatic frame on the right, zoom and pan together, then click **Use left frame**. **Show all** expands the shortlist beyond five eligible frames.
+Leave **Choose from ranked reference frames after preparation** off to use the usual median-exposure frame. To compare candidates, enable it under **Alignment**, then click **Process folders**. The app pauses after preparing the images. The left menu starts with the highest score. The right menu starts with the automatic frame, or the runner-up if Auto already ranks first. **Show all** expands the shortlist beyond five eligible frames. Hover over a candidate for its filename, exposure and score. Zoom and pan together, then click **Use left frame**. Only the left selection sets the reference. **Cancel** stops the attempt and keeps the prepared images.
 
 The score is a visual guide out of 100. When the Moon can be located across multiple exposure groups, 25% comes from agreement with other shutter times. The app samples masked coronal structure around the Moon and gives extra weight to the weakest match. This helps identify a candidate that could lose a bracket. The remaining 75% comes from image quality. With one shutter time or missing geometry, the app uses image quality alone.
 
@@ -318,7 +320,7 @@ Choose **More → Performance** before starting or resuming a stack. The app rem
 | **Balanced** | When using other applications. Limits parallel frame workers to half the logical cores, with a minimum of one, and budgets up to 40% of available memory for these tasks. |
 | **Maximum** | When stacking is the priority. Allows up to six workers for registration inputs and exposure matching and four for visual registration. Memory limits and pressure checks still apply. More workers may give little benefit on a busy drive. |
 
-During processing, the live panel shows the stack worker’s CPU use, resident RAM and speed. **100% CPU** means one fully occupied core. The speed switches between frames per minute, rows per second and file transfer rate. A dash means there are too few recent measurements. The panel updates once per second without requiring a profile.
+During processing, the live panel shows the stack worker’s CPU use, resident RAM and speed. **100% CPU** means one fully occupied core. The speed switches between frames per minute, rows per second and file transfer rate. A dash means there are too few recent measurements. The panel updates once per second without requiring a profile. Memory uses binary units (1 GiB = 1,024 MiB). Compare elapsed time for the same stage and inputs when trying a different preset. Higher CPU use alone does not tell you whether the stack finished sooner.
 
 For detailed job reports, enable **More → Performance → Record performance report** before starting a stack. This choice lasts for the session. Use **Open performance report…** in the same menu to select a saved `performance.html`.
 
@@ -344,7 +346,7 @@ Run a stack as usual. Open **performance.html** in the temporary job folder afte
 
 The profiler samples roughly twice per second and checks the job folder size every five seconds. Short peaks can fall between samples. Swap and available memory cover the whole computer. Disk counters cover the process across all drives. Stage times include nested stages, and operation times add the work of concurrent threads. Adding them together double-counts work.
 
-Worker counts depend on available memory, image size and the operation. Ordered frame processing reduces concurrency under memory pressure or when swap grows rapidly. The app preserves input order when combining results. Drag a preview slider and release it to render the new value. **Show unfiltered preview** reuses the current stretch at every zoom.
+Worker counts depend on available memory, image size and the operation. Ordered frame processing reduces concurrency under memory pressure or when swap grows rapidly. The app preserves input order when combining results.
 
 During integration and final export, the desktop warns after 60 seconds without a progress update. A slow drive or a long calculation can cause this. Keep the work and output drives connected. The warning clears when progress resumes. **Saving** and **Verifying** show progress for the current file. CoronaHDR computes a SHA-256 digest while copying and checks the saved file against it.
 
@@ -366,7 +368,7 @@ Developers can run `uv run --locked python scripts/benchmark_resources.py` for a
 | `HDR rows 4128:4224 of 4690` | Integration has reached row 4224 of this canvas. Writing masks, intermediates and final files can take more time after the last row. |
 | `Saving requested linear intermediate images` · `Saved … intermediate` | The selected stages are being written to temporary storage. Check free space if this slows down. |
 | `Feathering frame` | Standard aesthetic processing saves per-frame weights beside the prepared arrays in `feather-cache-v1` (about 4 bytes per pixel per frame for each distinct set of weights). A hit reuses verified weights. Changed masks or settings trigger recomputation. Uncached means saving was unavailable and processing continues. Experimental weighting bypasses this cache. You can delete this subfolder between runs to reclaim space. |
-| `PERFORMANCE` | `wall` is elapsed stage time, `cpu` is processor time and `process_peak_rss` is peak process memory in bytes. macOS can also show I/O block counts. The worker count adapts to available memory and CPU cores. One worker is normal when memory is limited or unknown. A timing line alone does not establish success. |
+| `PERFORMANCE` | `wall` is elapsed stage time, `cpu` is processor time and `process_peak_rss` is peak resident memory since the process started, displayed in B, KiB, MiB, GiB or larger units. macOS can also show I/O block counts. The worker count adapts to available memory and CPU cores. One worker is normal when memory is limited or unknown. A timing line alone does not establish success. |
 | `Reused matching preparation` · `Resumed completed acquisition` · `Reused completed defect handling` | Earlier work passed the applicable reuse checks. A completed result may go straight to copying final files. Use a fresh job to change the selection if review is skipped. |
 | `Final … HDR` · `Checking published output files` · `Completed` | Check the count actually used and how many were recovered. Wait for output verification. Here “published” means saved to the chosen local output folder. |
 
@@ -418,7 +420,7 @@ In this example the cyan rim contains usable measurements. The orange corners co
 
 ## Preview and export
 
-Use **Open HDR…** or the completed preview. Expand each section by clicking its heading. Collapsing a section hides the controls and keeps their settings. The original linear master stays unchanged.
+Use **Open HDR…** or the completed preview. Expand each section by clicking its heading. Collapsing a section hides the controls and keeps their settings. The original linear master stays unchanged. Drag a stretch, saturation or filter strength slider and release it to update the preview.
 
 | Control | Effect |
 |---|---|
@@ -428,7 +430,7 @@ Use **Open HDR…** or the completed preview. Expand each section by clicking it
 | **Midtones / Saturation** | Midtones sets the level mapped to middle gray. Lower it to brighten midtones. Saturation 0 gives grayscale, 1 preserves color strength and higher values intensify color and noise. |
 | **Color → Color neutralization** | Apply channel gains estimated from the corona. Compare prominence color before and after. This is a display adjustment. |
 | **AEL corona filters** | Combine NRGF, edge-aware WOW and ACHF for quick inspection. Adjust strength from 0% to 100% for the whole combination. **Outer corona** adds optional broad contrast. See [Outer-corona preview](#outer-corona-preview). |
-| **Show unfiltered preview** | All zoom levels use the same approximate filter preview. Toggle this to compare fine detail at the same stretch. Stretched export still computes enabled filters at full resolution. To save without them, turn off **AEL corona filters**. |
+| **Show unfiltered preview** | Toggle at any zoom to compare fine detail at the same stretch. The app reuses matching filtered and unfiltered previews. Changing the image or adjustments may require a new render. Stretched export still computes enabled filters at full resolution. To save without them, turn off **AEL corona filters**. |
 | **Export full master for EIP…** | Copy the open linear image and its portable settings. To include prominence recovery, open the highlights image first. See [EIP handoff](#preserve-the-moving-limb-in-eclipse-image-processor). |
 | **Crop → Select crop** | Drag a rectangle on the full image. **X** and **Y** start at 0 in the upper left and increase rightward and downward. **Width** and **Height** are native pixels. |
 | **Apply crop / Reset crop** | Apply limits the preview and stretched export to the chosen area. Reset restores the full field. Neither rewrites the master. |

@@ -88,13 +88,19 @@ def test_ranking_and_choice(monkeypatch,tmp_path):
 
 
 def test_picker_compares_and_selects(monkeypatch):
-    from PySide6.QtWidgets import QApplication,QComboBox,QDialog,QSlider
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QApplication,QComboBox,QDialog,QSlider,QCheckBox,QPushButton
     from coronahdr.desktop_reference import pick_reference
     app=QApplication.instance() or QApplication([])
     rows=candidates()
     def compare(dialog):
         a,b=dialog.findChildren(QComboBox)
         assert b.currentData()==(1 if rows[0]['automatic'] else next(i for i,r in enumerate(rows) if r['automatic']))
+        assert all(button.toolTip() for button in dialog.findChildren(QPushButton))
+        for expanded in (False, True):
+            dialog.findChild(QCheckBox).setChecked(expanded)
+            for menu in (a, b):
+                assert all(menu.itemData(i, Qt.ItemDataRole.ToolTipRole) for i in range(menu.count()))
         a.setCurrentIndex(2)
         dialog.findChild(QSlider).setValue(3)
         return 1

@@ -1481,8 +1481,10 @@ def test_desktop_labels_are_camera_neutral_and_controls_have_help(app, kind):
         assert all(widget.method.itemData(i, Qt.ItemDataRole.ToolTipRole) for i in range(widget.method.count()))
         assert widget.findChild(QSplitter).handle(1).toolTip()
         menu = widget.more_button.menu()
-        assert menu.toolTipsVisible()
-        assert all(action.toolTip() and action.toolTip() != action.text() for action in menu.actions() if not action.isSeparator())
+        for popup in (menu, widget.performance.menu):
+            assert popup.toolTipsVisible()
+            assert all(action.toolTip() and action.toolTip() != action.text()
+                       for action in popup.actions() if not action.isSeparator())
         for zoom in (1., 2.):
             assert 'enabled corona filters' in widget.hdr_preview.zoom_buttons[zoom].toolTip().lower()
         assert 'validity mask' in widget.hdr_preview.export_button.toolTip()
