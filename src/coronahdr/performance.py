@@ -119,11 +119,14 @@ def workers_for(name, count, task_bytes, cap=4, shared=0):
     """Leave a core and at least 40% of currently available RAM for other work."""
     available = available_memory()
     mode = preset()
-    if mode == 'maximum':
-        cap = {'registration inputs': 6, 'matching': 6, 'recovery': 6,
+    cpu_limit = _cpu_limit()
+    if name == 'registration inputs':
+        cap = cpu_limit
+    elif mode == 'maximum':
+        cap = {'matching': 6, 'recovery': 6,
                'visual registration': 4}.get(name, cap)
     budget = (available or 0)*(2 if mode == 'balanced' else 3)//5 - shared
-    workers = max(1, min(count, cap, _cpu_limit(), budget//max(1, task_bytes)))
+    workers = max(1, min(count, cap, cpu_limit, budget//max(1, task_bytes)))
     profiling.workers(name, workers)
     print(f'PERFORMANCE {name}: workers={workers}, available_memory={format_size(available)}', flush=True)
     return workers

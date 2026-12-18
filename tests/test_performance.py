@@ -70,3 +70,22 @@ def test_preset_limits_and_low_memory_fallback(monkeypatch):
     monkeypatch.setattr(performance, 'available_memory', lambda: None)
     monkeypatch.setenv('CORONAHDR_PERFORMANCE', 'maximum')
     assert performance.workers_for('matching', 20, 100) == 1
+
+
+def test_registration_input_workers_scale_with_system_resources(monkeypatch):
+    from coronahdr import performance
+    monkeypatch.setattr(os, 'cpu_count', lambda: 24)
+    task_bytes = 512 << 20
+    for mode, cpu_limit, memory_limit in [('automatic', 23, 2), ('balanced', 12, 1),
+                                          ('maximum', 23, 2)]:
+        monkeypatch.setenv('CORONAHDR_PERFORMANCE', mode)
+        monkeypatch.setattr(performance, 'available_memory', lambda: 48 << 30)
+        assert performance.workers_for('registration inputs', 30, task_bytes) == cpu_limit
+        assert performance.workers_for('registration inputs', 3, task_bytes) == 3
+        monkeypatch.setattr(performance, 'available_memory', lambda: 2 << 30)
+        assert performance.workers_for('registration inputs', 30, task_bytes) == memory_limit
+        monkeypatch.setattr(performance, 'available_memory', lambda: None)
+        assert performance.workers_for('registration inputs', 30, task_bytes) == 1
+    monkeypatch.setattr(os, 'cpu_count', lambda: 1)
+    monkeypatch.setattr(performance, 'available_memory', lambda: 48 << 30)
+    assert performance.workers_for('registration inputs', 30, task_bytes) == 1
