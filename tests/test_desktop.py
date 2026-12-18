@@ -1715,6 +1715,42 @@ def test_worker_decision_is_presented_and_answered(app, monkeypatch, tmp_path, a
     window.close()
 
 
+@pytest.mark.parametrize('chunks', [
+    [b'Prepared registration input 26/26\nCORONAHDR_REFERENCE\n'],
+    [b'Prepared registration input 26/26\r\nCORONAHDR_REFERENCE\r\n'],
+    [b'Prepared registration input 26/26\r', b'\nCORONAHDR_REFERENCE\r', b'\n'],
+])
+def test_worker_reference_request_accepts_platform_line_endings(app, monkeypatch, tmp_path, chunks):
+    from types import SimpleNamespace
+    window = CoronaWindow()
+    window.job_path = tmp_path/'job.json'
+    alignment = tmp_path/'alignment'
+    alignment.mkdir()
+    rows = [dict(index=5, eligible=True)]
+    (alignment/'candidates.json').write_text(json.dumps(rows))
+    replies = []
+    received = []
+    output = iter(chunks)
+    window.process = SimpleNamespace(readAllStandardOutput=lambda: next(output), write=replies.append)
+
+    def choose(parent, candidates):
+        assert candidates == rows
+        assert 'Choose a reference frame' in window.status.text()
+        received.append(candidates)
+        return 5
+
+    monkeypatch.setattr('coronahdr.desktop_reference.pick_reference', choose)
+    for i, _ in enumerate(chunks):
+        window.read_process()
+        if i < len(chunks)-1:
+            assert not replies
+    assert received == [rows]
+    assert replies == [b'5\n']
+    assert (tmp_path/'process.log').read_text() == 'Prepared registration input 26/26\nCORONAHDR_REFERENCE\n'
+    window.process = None
+    window.close()
+
+
 def test_worker_frame_review_sends_selected_candidates(app, monkeypatch, tmp_path):
     from types import SimpleNamespace
     import coronahdr.desktop as module

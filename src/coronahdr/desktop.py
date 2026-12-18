@@ -3,6 +3,7 @@ import json
 import codecs
 from html import escape
 from importlib import metadata
+from io import IncrementalNewlineDecoder
 import math
 import time
 from pathlib import Path
@@ -246,7 +247,7 @@ class CoronaWindow(QMainWindow):
         self.cancel_requested = False
         self.publication_tasks = set()
         self.buffer = ''
-        self.log_decoder = codecs.getincrementaldecoder('utf-8')(errors='replace')
+        self.log_decoder = IncrementalNewlineDecoder(codecs.getincrementaldecoder('utf-8')(errors='replace'), True)
         self.active_hdr_mode = None
         self.stage_names = []
         self.current_stage = None
@@ -908,7 +909,7 @@ class CoronaWindow(QMainWindow):
             self.hdr_preview.set_path('corona', None)
         self.cancel_requested = False
         self.buffer = ''
-        self.log_decoder = codecs.getincrementaldecoder('utf-8')(errors='replace')
+        self.log_decoder = IncrementalNewlineDecoder(codecs.getincrementaldecoder('utf-8')(errors='replace'), True)
         self.active_hdr_mode = None
         mode = self.job.get('hdr_mode', 'aesthetic')
         if self.job.get('kind') == 'folders':
