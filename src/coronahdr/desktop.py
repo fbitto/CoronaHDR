@@ -1157,10 +1157,13 @@ class CoronaWindow(QMainWindow):
                 self.show_activity(f'Preparing {self.active_hdr_mode} processing…')
             frame_match = re.search(r'Prepared full field (\d+)/(\d+)', line)
             registration_match = re.search(r'Prepared registration input (\d+)/(\d+)', line)
+            activity_match = re.fullmatch(r'(.+): (\d+)/(\d+) (frames|rows|components)(?: — .*)?', line)
             row_match = re.search(r'HDR rows \d+:(\d+) of (\d+)', line)
             matching = re.search(r'(Empirical match|Feathering frame|Checking recovery) (\d+)/(\d+)', line)
             if matching:
                 self.show_activity(matching[1], int(matching[2]), int(matching[3]), 'frames')
+            elif activity_match:
+                self.show_activity(activity_match[1], int(activity_match[2]), int(activity_match[3]), activity_match[4])
             elif registration_match:
                 self.show_activity('Preparing registration inputs', int(registration_match[1]),
                                    int(registration_match[2]), 'frames')
@@ -1169,7 +1172,7 @@ class CoronaWindow(QMainWindow):
                 if done == total:
                     self.show_activity('Preparing alignment…')
                 else:
-                    self.show_activity('Preparing images', done, total, 'frames')
+                    self.show_activity('Preparing light frames', done, total, 'frames')
             elif row_match:
                 if not self.cancel_requested:
                     self.storage_watch.start()
@@ -1180,6 +1183,8 @@ class CoronaWindow(QMainWindow):
                     self.show_activity('Integrating aligned frames', done, total, 'rows')
             elif line.startswith('Prepared matching auxiliary'):
                 self.show_activity('Preparing response-matching measurements…')
+            elif line.startswith('Verifying and reusing saved calibration masters'):
+                self.show_activity(line)
             elif line.startswith('Empirical match'):
                 self.show_activity('Matching exposures and backgrounds…')
             elif line.startswith('Saved ') and ' intermediate ' in line:

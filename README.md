@@ -106,11 +106,11 @@ Input folders must contain only supported RAW files directly inside them. A subf
 |---|---|
 | **Lights** | Totality exposures from the same camera body, ISO, aperture and focal length. Shutter times can vary. Short exposures preserve bright regions and long exposures can record faint outer structure. Include frames with a measurable lunar edge and overlapping coronal detail. |
 | **Bias** | Short covered exposures at the same ISO. These estimate the detector offset, also called the pedestal. |
-| **Dark** | Covered exposures matched to the lights. Each target needs exactly one compatible dark master, including matching exposure time and sensor temperature. Automatic scaling is disabled. |
+| **Dark** | Covered exposures matched to the lights and, if Dark Flat is empty, the flats. Exact exposure matches are preferred. If none exists, the desktop suggests the nearest compatible exposure and asks which master to use. Automatic scaling is disabled. |
 | **Flat** | Evenly illuminated frames taken with the same optics, aperture, focal length and focus. They help correct vignetting and pixel response. |
-| **Dark Flat** | Covered frames matched to the flats’ exposure and temperature. They correct the flats before normalization. |
+| **Dark Flat** | Optional separate covered frames for the flats’ exposure and temperature. Leave this empty to reuse the Dark folder for flat correction. |
 
-Dark matching requires measured or explicitly declared temperature. If the camera metadata lacks it, use a recipe with verified values or leave the unmatched role empty and review the resulting warning. Never invent temperatures or put bias frames in the dark folder.
+Dark matching uses measured or explicitly declared temperature. If the RAW metadata lacks it, the desktop can record your confirmation of matching temperature conditions. Approximate exposure selection is recorded in the calibration report and can leave residual or excess thermal correction. Keep illuminated flats, covered darks and bias frames in their respective roles.
 
 | Storage and output | Effect |
 |---|---|
@@ -322,7 +322,7 @@ Choose **More → Performance** before starting or resuming a stack. The app rem
 
 Independent frame workers scale with the number of frames, logical cores and available memory. Automatic and Maximum leave one logical core free and budget up to 60% of available RAM. Balanced leaves half the logical cores free and budgets up to 40%. Detector scans have a separate, stricter memory budget of up to 25% of total RAM and 50% of available RAM (40% in Balanced). Automatic and Balanced cap defect preparation at three workers and integration at eight to limit concurrent disk access. Light preparation budgets 64 bytes per image pixel plus 256 MiB per worker, and registration inputs budget 512 MiB per worker.
 
-During processing, the live panel shows the stack worker’s CPU use, resident RAM and speed. **100% CPU** means one fully occupied core. The speed switches between frames per minute, rows per second and file transfer rate. A dash means there are too few recent measurements. The panel updates once per second without requiring a profile. Memory uses binary units (1 GiB = 1,024 MiB). Compare elapsed time for the same stage and inputs when trying a different preset. Higher CPU use alone does not tell you whether the stack finished sooner.
+During processing, the live panel shows the stack worker’s CPU use, resident RAM and speed. **100% CPU** means all logical cores are fully occupied; the equivalent number of fully occupied logical cores appears in parentheses. The speed switches between frames per minute, rows per second and file transfer rate. A dash means there are too few recent measurements. The panel updates once per second without requiring a profile. Memory uses binary units (1 GiB = 1,024 MiB). Compare elapsed time for the same stage and inputs when trying a different preset. Higher CPU use alone does not tell you whether the stack finished sooner.
 
 For detailed job reports, enable **More → Performance → Record performance report** before starting a stack. This choice lasts for the session. Use **Open performance report…** in the same menu to select a saved `performance.html`.
 
@@ -361,7 +361,9 @@ Developers can run `uv run --locked python scripts/benchmark_resources.py` for a
 | Log fragment or status | Meaning and action |
 |---|---|
 | `Inspecting image folders` · `lunar mask fit` | CoronaHDR is reading metadata and fitting the Moon for exclusion. The residual is in native pixels. This measures the limb fit, not the accuracy of coronal registration. Investigate unusually large changes between similar exposures. |
-| `Built … master(s)` · `Prepared full field` | Calibration masters and full-resolution frames are being prepared. Keep the temporary drive connected. The progress bar restarts for each activity. An animated bar means the count is unknown. |
+| `Loading bias calibration frames` · `Building bias master 1/1` · `Building dark master 1/3` | Individual calibration folders are being read and masters combined. Frame and row counts show progress within each operation, and each dark exposure/temperature group has its own master. |
+| `Correcting flat master` · `Normalizing flat master` · `Prepared full field` | The flat master is corrected and normalized before full-resolution light preparation. Keep the temporary drive connected. The progress bar restarts for each activity. An animated bar means the count is unknown. |
+| `Ranking reference candidates` · `Registering translations` · `Checking reference radiometry` | Reference scoring, translation registration and reference-level brightness checks are separate operations. |
 | `Accepted … frames` · `canvas` · `origin` | This is the current registration result. A union spans the transformed fields. An intersection uses their overlap. Shape is height × width and origin is in y, x order. A negative origin can be normal after alignment. |
 | `Stack refinement with … verified contributors` · `Stack pass …` | Pass 3 is testing a correction for each frame. A failed correction leaves the previous alignment available. Check the final integration count separately. |
 | `Registration complete` · `integration deferred until frame selection` · `Checking recovery` | Geometry is ready. Allow the extra tests to finish, then look for the review dialog. No final HDR has been written at this stage. |

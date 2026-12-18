@@ -33,7 +33,9 @@ def test_replay_preserves_registration_and_restores_hdr(tmp_path, monkeypatch, c
     assert record['scores'][32, 32] == record['scores'].max()
     np.testing.assert_allclose(record['refined'], live[0][1])
     event = capsys.readouterr().out
-    assert event.startswith('CORONAHDR_ALIGNMENT pair-')
+    alignment_events = [line for line in event.splitlines() if line.startswith('CORONAHDR_ALIGNMENT ')]
+    assert len(alignment_events) == 1
+    assert alignment_events[0].startswith('CORONAHDR_ALIGNMENT pair-')
     app = QApplication.instance() or QApplication([])
     window = CoronaWindow()
     window.job_path = tmp_path/'job.json'

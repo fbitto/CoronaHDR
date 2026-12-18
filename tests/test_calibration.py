@@ -151,3 +151,20 @@ def test_confirmed_dark_temperature_group_preserves_measured_checks():
         build_master([unknown, measured, sensor(data, 'dark', temperature_c=13., **group)], 'dark')
     with pytest.raises(ValueError, match='exposure'):
         calibrate(sensor(data, exposure_s=3., **group), dark=dark)
+
+
+def test_explicit_approximate_dark_exposure_preserves_other_checks():
+    data = np.full((64, 64), 100.)
+    near = master(data, 'dark', exposure_s=1.5)
+    exact = master(data, 'dark', exposure_s=2.)
+    light = sensor(data + 200, confirmed_dark_exposure_s=1.5)
+    assert select_dark(light, [near, exact]) is exact
+    assert select_dark(light, [near]) is near
+    result, metadata = calibrate(light, dark=near)
+    np.testing.assert_array_equal(result, 200.)
+    assert any('approximate dark correction' in step and 'no exposure scaling' in step
+               for step in metadata['calibration_steps'])
+    with pytest.raises(ValueError, match='temperature'):
+        calibrate(light, dark=master(data, 'dark', exposure_s=1.5, temperature_c=13.))
+    with pytest.raises(ValueError, match='exposure'):
+        calibrate(light, dark=master(data, 'dark', exposure_s=1.6))

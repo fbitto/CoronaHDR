@@ -83,9 +83,12 @@ def cache_input(frame, directory):
     return CachedFrame(data, frame.metadata, frame.path, detector=isinstance(frame, SensorFrame))
 
 
-def tiled_master(inputs, role, directory, rows):
+def tiled_master(inputs, role, directory, rows, *, group_index=1, group_count=1):
     if not inputs:
         raise ValueError(f'No {role} calibration inputs')
+    activity = f'Building {role.replace("_", "-")} master {group_index}/{group_count}'
+    print(f'{activity} from {len(inputs)} frames', flush=True)
+    print(f'{activity}: 0/{inputs[0].data.shape[0]} rows', flush=True)
     data = mapped(directory/f'{role}.npy', inputs[0].data.shape)
     first = None
     missing = 0
@@ -97,6 +100,7 @@ def tiled_master(inputs, role, directory, rows):
         for source in inputs:
             release_pages(source)
         missing += int((~np.isfinite(tile.data)).sum())
+        print(f'{activity}: {end}/{data.shape[0]} rows', flush=True)
     metadata = dict(first.metadata, active_area_xywh=inputs[0].metadata['active_area_xywh'],
                     master_missing_samples=missing)
     data.flush()
@@ -106,10 +110,12 @@ def tiled_master(inputs, role, directory, rows):
 def tiled_flat(flat, bias, dark, directory, rows):
     corrected = mapped(directory/'corrected_flat.npy', flat.data.shape)
     steps = None
+    print(f'Correcting flat master: 0/{flat.data.shape[0]} rows', flush=True)
     for start, end in bands(flat.data.shape[0], rows):
         corrected[start:end], steps = subtract_detector(slice_input(flat, start, end),
             slice_input(bias, start, end) if bias else None,
             slice_input(dark, start, end) if dark else None)
+        print(f'Correcting flat master: {end}/{flat.data.shape[0]} rows', flush=True)
     factors = {}
     state = flat.metadata['state']
     if state == 'linear_cfa':
@@ -121,13 +127,15 @@ def tiled_flat(flat, bias, dark, directory, rows):
     else:
         groups = [('mono', (slice(None), slice(None)))]
     normalized = mapped(directory/'normalized_flat.npy', flat.data.shape)
-    for name, selection in groups:
+    print(f'Normalizing flat master: 0/{len(groups)} components', flush=True)
+    for completed, (name, selection) in enumerate(groups, 1):
         values = corrected[selection]
         valid = np.isfinite(values) & (values > 0)
         if valid.sum() < 16:
             raise ValueError(f'Insufficient positive corrected flat samples for {name}')
         factors[name] = float(np.median(values[valid]))
         normalized[selection] = np.where(valid, values/factors[name], np.nan)
+        print(f'Normalizing flat master: {completed}/{len(groups)} components — {name}', flush=True)
     normalized.flush()
     return Master(normalized, dict(flat.metadata, flat_normalization=factors,
         flat_normalization_method='one median per detector phase/channel after pedestal/dark-flat correction; no light normalization',
@@ -495,8 +503,12 @@ def prepare_disk_inputs(recipe, base, work, rows):
     if set(calibration)-{'bias', 'dark', 'flat', 'dark_flat'}:
         raise ValueError('Unknown calibration role')
     masters = {}
+    if not calibration:
+        print('No calibration frames supplied; preparing lights without calibration masters', flush=True)
     for role, entries in calibration.items():
         inputs = []
+        activity = f'Loading {role.replace("_", "-")} calibration frames'
+        print(f'{activity}: 0/{len(entries)} frames', flush=True)
         for index, item in enumerate(entries):
             source = load_item(item, base)
             if not isinstance(source, SensorFrame):
@@ -504,6 +516,7 @@ def prepare_disk_inputs(recipe, base, work, rows):
             inputs.append(cache_input(source, work/f'input_{role}_{index:03d}'))
             del source
             release_pages(inputs[-1])
+            print(f'{activity}: {index+1}/{len(entries)} frames — {inputs[-1].path.name}', flush=True)
         groups = {}
         for frame in inputs:
             key = dark_group_key(frame) if role in ('dark', 'dark_flat') else None
@@ -514,7 +527,8 @@ def prepare_disk_inputs(recipe, base, work, rows):
         for index, group in enumerate(groups.values()):
             folder = work/f'master_{role}_{index:03d}'
             folder.mkdir()
-            masters[role].append(tiled_master(group, role, folder, rows))
+            masters[role].append(tiled_master(group, role, folder, rows,
+                                             group_index=index+1, group_count=len(groups)))
             release_pages(masters[role][-1])
         print(f'Built {len(masters[role])} {role} master(s)', flush=True)
     bias = masters.get('bias', [None])[0]
@@ -522,7 +536,10 @@ def prepare_disk_inputs(recipe, base, work, rows):
     if masters.get('dark_flat') and flat is None:
         raise ValueError('dark_flat supplied without flat')
     if flat:
-        flat = tiled_flat(flat, bias, select_dark(flat, masters.get('dark_flat', [])), work, rows)
+        flat_darks = masters.get('dark_flat', [])
+        if not flat_darks and recipe.get('processing', {}).get('shared_dark_folder'):
+            flat_darks = masters.get('dark', [])
+        flat = tiled_flat(flat, bias, select_dark(flat, flat_darks), work, rows)
         masters['flat'] = [flat]
         release_pages(flat)
     frames = []
@@ -547,6 +564,7 @@ def prepare_disk_inputs(recipe, base, work, rows):
     # Keep decoder cache access on its owning thread. The calibration maps are
     # read-only and must stay open until every band worker has finished.
     from .performance import workers_for, ordered_map
+    print(f'Preparing light frames: 0/{len(recipe["frames"])} frames', flush=True)
     lights = (read_light(i, item) for i, item in enumerate(recipe['frames']))
     first = next(lights)
     pixels = int(np.prod(first[1].data.shape[:2]))
@@ -591,6 +609,7 @@ def run_disk_manifest(recipe, base, output, *, prepare_only=False):
     work.mkdir(parents=True)
     preparation_directory = work.resolve()
     if options.get('cache_from'):
+        print('Verifying and reusing saved calibration masters and prepared light frames', flush=True)
         previous_report = json.loads((Path(options['cache_from'])/'report.json').read_text())
         if options.get('lunar_margin_px') is None and 'lunar_margin_px' in previous_report.get('output', {}):
             options['lunar_margin_px'] = previous_report['output']['lunar_margin_px']

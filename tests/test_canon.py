@@ -254,7 +254,7 @@ def test_failed_dark_preparation_can_resume_with_temperature_confirmation(tmp_pa
                   calibration={'dark': [dict(path=str(tmp_path/'dark.CR3'), overrides={})]},
                   processing=dict(registration_roi_xywh=[0, 0, 512, 512]))
     (previous/'recipe.json').write_text(json.dumps(recipe))
-    monkeypatch.setattr(module, 'camera_exif', lambda path: {})
+    monkeypatch.setattr(module, 'camera_exif', lambda path: dict(exposure_s=.1))
     monkeypatch.setattr('coronahdr.decisions.ask', lambda *args: 'Confirm matching temperatures')
     def run(manifest, source, *, prepare_only):
         saved = json.loads(manifest.read_text())
@@ -267,3 +267,38 @@ def test_failed_dark_preparation_can_resume_with_temperature_confirmation(tmp_pa
     monkeypatch.setattr('coronahdr.pipeline.run_manifest', run)
     module.prepare_canon({}, tmp_path, tmp_path/'continued', resume_from=previous)
     assert json.loads((previous/'recipe.json').read_text()) == recipe
+
+
+def test_shared_dark_folder_suggests_closest_exposures_once(tmp_path, monkeypatch):
+    import coronahdr.canon as module
+    folders = {role: tmp_path/role for role in ('light', 'dark', 'flat')}
+    exposures = {'light': [.5, .5, .4], 'dark': [.4, .6], 'flat': [.002, .002]}
+    metadata = {}
+    for role, folder in folders.items():
+        folder.mkdir()
+        for index, exposure in enumerate(exposures[role]):
+            path = folder/f'{index}.CR3'
+            path.write_bytes(b'fixture')
+            metadata[path] = dict(sensor_id='Canon fixture serial 1', iso=100, aperture=8,
+                                  focal_length_mm=250, exposure_s=exposure)
+    monkeypatch.setattr(module, 'camera_exif', lambda path: metadata[path])
+    monkeypatch.setattr(module, 'decode_raw', lambda path: (eclipse(), {}))
+    prompts = []
+    def ask(message, choices, default):
+        prompts.append((message, choices))
+        return choices[1]
+    monkeypatch.setattr('coronahdr.decisions.ask', ask)
+    recipe = canon_recipe(folders, tmp_path/'work')
+    assert recipe['processing']['shared_dark_folder']
+    assert 'dark_flat' not in recipe['calibration']
+    assert len(prompts) == 3  # temperature, missing light exposure, missing flat exposure
+    assert 'No exact dark for light exposure 0.5' in prompts[1][0]
+    assert 'No exact dark for flat exposure 0.002' in prompts[2][0]
+    for entry in recipe['frames'][:2] + recipe['calibration']['flat']:
+        assert entry['overrides']['confirmed_dark_exposure_s'] == .4
+    assert 'confirmed_dark_exposure_s' not in recipe['frames'][2]['overrides']
+    group = recipe['frames'][0]['overrides']['confirmed_dark_temperature_group']
+    assert recipe['calibration']['flat'][0]['overrides']['confirmed_dark_temperature_group'] == group
+    assert len(recipe['dark_exposure_warnings']) == 2
+    with pytest.raises(ValueError, match='Flat frames must be separate'):
+        canon_recipe(dict(folders, dark_flat=folders['flat']), tmp_path/'work')

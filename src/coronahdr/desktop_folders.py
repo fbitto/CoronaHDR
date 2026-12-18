@@ -51,9 +51,9 @@ class FolderDialog(QDialog):
             path_tooltip(edit, {
                 'light': 'Choose the original eclipse exposures from one camera at the same ISO, aperture and focal length. Shutter speeds can vary. Use only RAW files with no subfolders.',
                 'bias': 'Optional. Use short, covered exposures from the same camera at the same ISO to measure the detector offset. Bias frames cannot measure thermal signal.',
-                'dark': 'Optional. Use covered exposures matched to the lights by camera, ISO, exposure time and temperature. They measure detector offset and thermal signal.',
-                'flat': 'Optional. Use evenly illuminated exposures taken with the same optics, focus and aperture to correct uneven illumination and pixel response.',
-                'dark_flat': 'Optional. Use covered exposures matched to the flats, including their exposure time and ISO. These correct the offset and thermal signal in the flats.'}[role])
+                'dark': 'Optional. Select covered exposures from the same camera and ISO at matching temperatures. Include the exposure times used by lights and flats if sharing one Dark folder. When an exact exposure is missing, you can explicitly select a nearby exposure for approximate correction without scaling.',
+                'flat': 'Optional. Use evenly illuminated exposures taken with the same optics, focus and aperture to correct uneven illumination and pixel response. If Dark Flat is empty, the app checks the Dark folder for a matching exposure before normalizing the flats.',
+                'dark_flat': 'Optional. Select a separate folder of covered exposures for flats, at the same ISO and temperature. Leave this empty to use the Dark folder for both lights and flats. If an exact flat exposure is missing, you can select the closest available dark exposure. Select illuminated images only in Flat.'}[role])
             self.folders[role] = edit
             row = QWidget()
             line = QHBoxLayout(row)
@@ -379,8 +379,10 @@ class FolderDialog(QDialog):
             self.bias_fallback.setChecked(False)
         if self.bias_fallback.isChecked():
             text = 'Warning: bias corrects the pedestal only. Thermal current, hot pixels and exposure-dependent dark signal are not corrected by bias alone. You may continue.'
-        elif not self.folders['dark'].text() or not self.folders['dark_flat'].text():
-            text = 'Warning: dark or dark-flat correction is missing. Processing may continue; residual dark signal can affect the result.'
+        elif self.folders['dark'].text() and not self.folders['dark_flat'].text():
+            text = 'The Dark folder supplies calibration for lights and flats. If an exact exposure is missing, you can approve a nearby dark exposure.'
+        elif not self.folders['dark'].text():
+            text = 'Warning: dark correction is missing for lights. Processing may continue; residual dark signal can affect the result.'
         else:
             text = 'Calibration compatibility will be checked. Validated bias files in dark slots are accepted with a pedestal-only warning; no thermal correction is claimed.'
         self.calibration_warning.setText(text)

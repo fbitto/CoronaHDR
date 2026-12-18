@@ -15,7 +15,8 @@ class PerformanceBar(QLabel):
         super().__init__()
         self.setWordWrap(True)
         self.setStyleSheet('background:#161c22; color:#87dbed; padding:7px; border-radius:6px;')
-        self.setToolTip('Stack process only. CPU counts 100% per core. RAM is current resident memory. '
+        self.setToolTip('Stack process only. CPU is the percentage of total logical CPU capacity, '
+                        'with the equivalent number of fully occupied logical cores in parentheses. RAM is current resident memory. '
                         'Speed follows the current operation. A dash means there is no recent reading.')
         self.hide()
         self.timer = QTimer(self)
@@ -57,6 +58,7 @@ class PerformanceBar(QLabel):
     def start(self, process, environment, job_path):
         self.process = process
         self.worker_pid = None
+        self.logical_cpus = os.cpu_count() or 1
         self.mode = self.choices.checkedAction().data()
         environment.insert('CORONAHDR_PERFORMANCE', self.mode)
         environment.insert('CORONAHDR_PROFILE', '1' if self.record.isChecked() else '0')
@@ -113,7 +115,8 @@ class PerformanceBar(QLabel):
             seconds, memory = process_sample(pid)
             ram = format_size(memory)
             if self.last and now > self.last[0] and seconds >= self.last[1]:
-                cpu = f'{100*(seconds-self.last[1])/(now-self.last[0]):.0f}%'
+                cores = (seconds-self.last[1])/(now-self.last[0])
+                cpu = f'{100*cores/self.logical_cpus:.1f}% ({cores:.1f}/{self.logical_cpus} cores)'
             self.last = now, seconds
         except (OSError, AttributeError, ValueError, IndexError):
             self.last = None
@@ -124,5 +127,5 @@ class PerformanceBar(QLabel):
             elif unit == 'frames':
                 speed = f'{value*60:.1f} frames/min'
             else:
-                speed = f'{value:,.0f} rows/s'
+                speed = f'{value:,.0f} {unit}/s'
         self.setText(f'{self.mode.title()}    ·    CPU {cpu}    ·    RAM {ram}    ·    Speed {speed}')

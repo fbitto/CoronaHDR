@@ -112,7 +112,10 @@ def prepare_recipe(recipe, base):
     if masters.get('dark_flat') and flat is None:
         raise ValueError('dark_flat supplied without flat frames')
     if flat is not None:
-        flat = normalize_flat(flat, bias, select_dark(flat, masters.get('dark_flat', [])))
+        flat_darks = masters.get('dark_flat', [])
+        if not flat_darks and recipe.get('processing', {}).get('shared_dark_folder'):
+            flat_darks = masters.get('dark', [])
+        flat = normalize_flat(flat, bias, select_dark(flat, flat_darks))
         masters['flat'] = [flat]
     frames = []
     for item in recipe['frames']:

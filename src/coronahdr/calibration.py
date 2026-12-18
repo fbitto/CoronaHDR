@@ -13,7 +13,7 @@ class Master:
     provenance: list
 
 
-def compatible(target, source, dark=False):
+def compatible(target, source, dark=False, *, allow_confirmed_exposure=False):
     if target.data.shape != source.data.shape:
         raise ValueError('Calibration shape mismatch')
     for key in ('state', 'sensor_id', 'iso', 'gain', 'active_area_xywh'):
@@ -26,18 +26,28 @@ def compatible(target, source, dark=False):
             if target.metadata.get(key) != source.metadata.get(key):
                 raise ValueError(f'Flat optical configuration {key} mismatch')
     if dark:
-        for key in ('exposure_s', 'temperature_c'):
-            a, b = target.metadata.get(key), source.metadata.get(key)
-            if key == 'temperature_c' and (a is None or b is None):
-                group = target.metadata.get('confirmed_dark_temperature_group')
-                if (isinstance(group, str) and group and group == source.metadata.get('confirmed_dark_temperature_group')
-                        and all(value is None or (isinstance(value, (int, float)) and np.isfinite(value))
-                                for value in (a, b))):
-                    continue
-            if not all(isinstance(value, (int, float)) and np.isfinite(value) for value in (a, b)):
-                raise ValueError(f'Dark compatibility requires measured or explicitly declared {key}')
-            if not np.isclose(a, b, rtol=0, atol=1e-9):
-                raise ValueError(f'Dark {key} mismatch; automatic scaling is disabled')
+        a, b = target.metadata.get('exposure_s'), source.metadata.get('exposure_s')
+        if not all(isinstance(value, (int, float)) and np.isfinite(value) for value in (a, b)):
+            raise ValueError('Dark compatibility requires measured or explicitly declared exposure_s')
+        approved = target.metadata.get('confirmed_dark_exposure_s')
+        if not np.isclose(a, b, rtol=0, atol=1e-9) and not (
+                allow_confirmed_exposure and target.metadata['role'] in ('light', 'flat') and approved == b):
+            raise ValueError('Dark exposure_s mismatch; automatic scaling is disabled')
+        check_dark_temperature(target.metadata, source.metadata)
+
+
+def check_dark_temperature(target, source):
+    a, b = target.get('temperature_c'), source.get('temperature_c')
+    group = target.get('confirmed_dark_temperature_group')
+    if (a is None or b is None) and (isinstance(group, str) and group
+            and group == source.get('confirmed_dark_temperature_group')
+            and all(value is None or (isinstance(value, (int, float)) and np.isfinite(value))
+                    for value in (a, b))):
+        return
+    if not all(isinstance(value, (int, float)) and np.isfinite(value) for value in (a, b)):
+        raise ValueError('Dark compatibility requires measured or explicitly declared temperature_c')
+    if not np.isclose(a, b, rtol=0, atol=1e-9):
+        raise ValueError('Dark temperature_c mismatch; automatic scaling is disabled')
 
 
 def dark_group_key(frame):
@@ -93,9 +103,12 @@ def subtract_detector(frame, bias=None, dark=None):
         if bias.metadata['role'] != 'bias':
             raise ValueError('Pedestal master must have role=bias')
     if dark is not None:
-        compatible(frame, dark, dark=True)
+        compatible(frame, dark, dark=True, allow_confirmed_exposure=True)
         if dark.metadata['role'] not in ('dark', 'dark_flat'):
             raise ValueError('Dark master role must be dark or dark_flat')
+    if dark is not None and not np.isclose(m['exposure_s'], dark.metadata['exposure_s'], rtol=0, atol=1e-9):
+        steps.append(f"user confirmed approximate dark correction: {m['exposure_s']:.9g}s target, "
+                     f"{dark.metadata['exposure_s']:.9g}s dark; no exposure scaling")
     if dark is not None and (m.get('confirmed_dark_temperature_group') and
                             m.get('confirmed_dark_temperature_group') == dark.metadata.get('confirmed_dark_temperature_group')):
         steps.append('user confirmed matching dark temperature conditions; some sensor temperatures are unavailable')
@@ -165,6 +178,13 @@ def select_dark(frame, darks):
             matches.append(dark)
         except ValueError as error:
             reasons.append(str(error))
+    if not matches and frame.metadata.get('confirmed_dark_exposure_s') is not None:
+        for dark in darks:
+            try:
+                compatible(frame, dark, dark=True, allow_confirmed_exposure=True)
+                matches.append(dark)
+            except ValueError as error:
+                reasons.append(str(error))
     if len(matches) != 1:
         raise ValueError(f'Exactly one compatible dark is required when darks are supplied; found {len(matches)}: {reasons}')
     return matches[0]

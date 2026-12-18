@@ -107,6 +107,26 @@ def test_disk_pipeline_matches_memory_at_identity_and_subpixel(tmp_path):
     assert report['output']['origin_reference_yx'] == [0, 0]
 
 
+def test_disk_preparation_reports_calibration_groups_and_progress(tmp_path, capsys):
+    from coronahdr.streaming import prepare_disk_inputs
+    manifest = make_cfa_scene(tmp_path/'inputs')
+    recipe = json.loads(manifest.read_text())
+    work = tmp_path/'work'
+    work.mkdir()
+    prepare_disk_inputs(recipe, manifest.parent, work, 64)
+    log = capsys.readouterr().out
+    for role, count in [('bias', 3), ('dark', 8), ('flat', 3), ('dark-flat', 3)]:
+        assert f'Loading {role} calibration frames: 0/{count} frames' in log
+        assert f'Loading {role} calibration frames: {count}/{count} frames' in log
+    for role, groups in [('bias', 1), ('dark', 4), ('flat', 1), ('dark-flat', 1)]:
+        for group in range(1, groups+1):
+            assert f'Building {role} master {group}/{groups}: 0/192 rows' in log
+            assert f'Building {role} master {group}/{groups}: 192/192 rows' in log
+    assert 'Correcting flat master: 192/192 rows' in log
+    assert log.index('Normalizing flat master: 4/4 components') < log.index('Preparing light frames: 0/4 frames')
+    assert 'Prepared full field 4/4' in log
+
+
 def test_registration_only_preserves_scientific_master_and_masks(tmp_path, monkeypatch):
     from coronahdr import streaming
     manifest = make_scene(tmp_path/'inputs')
@@ -404,3 +424,27 @@ def test_invalid_processing_options_do_not_silently_fall_back(tmp_path, processi
     with pytest.raises(ValueError, match=message):
         run_manifest(manifest, tmp_path/'output')
     assert not (tmp_path/'output').exists()
+
+
+def test_shared_dark_folder_disk_and_memory_match(tmp_path):
+    from coronahdr.pipeline import prepare_recipe
+    from coronahdr.streaming import prepare_disk_inputs
+    manifest = make_cfa_scene(tmp_path/'inputs')
+    recipe = json.loads(manifest.read_text())
+    recipe['processing'] = dict(shared_dark_folder=True)
+    del recipe['calibration']['dark_flat']
+    recipe['calibration']['dark'] = [item for item in recipe['calibration']['dark']
+                                     if not item['path'].startswith('dark_1_')]
+    recipe['frames'][1]['overrides'] = dict(confirmed_dark_exposure_s=.25)
+    for item in recipe['calibration']['flat']:
+        item['overrides'] = dict(confirmed_dark_exposure_s=1.)
+    expected, memory_masters = prepare_recipe(recipe, manifest.parent)
+    work = tmp_path/'work'
+    work.mkdir()
+    actual, original_inputs, disk_masters = prepare_disk_inputs(recipe, manifest.parent, work, 35)
+    for a, b in zip(actual, expected):
+        np.testing.assert_allclose(a.data, b.data, equal_nan=True, atol=1e-12)
+    assert 'dark_flat' not in disk_masters
+    for masters in (memory_masters, disk_masters):
+        assert any('approximate dark correction' in step for step in masters['flat'][0].metadata['flat_corrections'])
+    assert any('approximate dark correction' in step for step in actual[1].metadata['calibration_steps'])

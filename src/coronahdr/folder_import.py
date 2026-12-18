@@ -230,8 +230,9 @@ def run_folders(job_path):
     identity_warning = saved_report.get('recipe', {}).get('camera_identity_warning')
     if identity_warning:
         warn(identity_warning)
-    for message in saved_report.get('recipe', {}).get('dark_temperature_warnings', []):
-        warn(message)
+    for key in ('dark_temperature_warnings', 'dark_exposure_warnings'):
+        for message in saved_report.get('recipe', {}).get(key, []):
+            warn(message)
     rejected = saved_report.get('rejected_frames', [])
     retryable = any(item.get('reason') != 'Reference-level radiometric disagreement' for item in rejected)
     if retryable and reused_registration and not job.get('ael_visual_review') and not job.get('_shared_geometry'):
@@ -289,7 +290,10 @@ def run_folders(job_path):
         if not job['folders'].get('dark'):
             warn('No thermal-dark correction. Bias subtraction, when supplied, removes only the pedestal.')
         if not job['folders'].get('dark_flat'):
-            warn('No dark-flat correction. Flat thermal signal may remain after bias correction.')
+            if saved_report.get('recipe', {}).get('processing', {}).get('shared_dark_folder'):
+                print('Flat calibration uses masters from the shared Dark folder.', flush=True)
+            else:
+                warn('No dark-flat correction. Flat thermal signal may remain after bias correction.')
     job['bias_folder_aliases'] = aliases
     saved_visual = job.get('ael_visual_review') if alignment == 'ael_visual' else None
     geometry = saved_visual or job['profile_review']

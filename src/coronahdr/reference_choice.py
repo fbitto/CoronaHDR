@@ -55,6 +55,8 @@ def rank_frames(images, inputs, recipe, factor):
     roi = recipe['processing'].get('registration_roi_xywh') or (0, 0)
     automatic = recipe['processing'].get('automatic_reference', recipe.get('reference'))
     entries, footprints, samples = [], [], []
+    count = sum(frame is not None for frame in images)
+    print(f'Ranking reference candidates: 0/{count} frames', flush=True)
     for i, frame in enumerate(images):
         if frame is None:
             continue
@@ -109,6 +111,7 @@ def rank_frames(images, inputs, recipe, factor):
             detail=detail, usable=usable, inner_fraction=near, field_fraction=broad,
             exposure=float(metadata.get('exposure_s') or frame.scale),
             limb=metadata.get('lunar_mask_fit_median_residual_px'), eligible=bool(mask.sum()>=256)))
+        print(f'Ranking reference candidates: {len(entries)}/{count} frames — {entries[-1]["name"]}', flush=True)
     common = np.mean(footprints, axis=0)
     median = np.median(np.log([r['exposure'] for r in entries]))
     for row, footprint in zip(entries, footprints):

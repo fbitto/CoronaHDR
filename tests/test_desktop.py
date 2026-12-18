@@ -1221,6 +1221,10 @@ def test_folder_bias_fallback_and_mode_controls(app):
     dialog.bias_fallback.setChecked(True)
     assert 'Thermal current' in dialog.calibration_warning.text()
     assert 'You may continue' in dialog.calibration_warning.text()
+    dialog.folders['dark'].setText('/original/Dark')
+    assert 'Dark folder supplies calibration for lights and flats' in dialog.calibration_warning.text()
+    assert 'closest available dark exposure' in dialog.folders['dark_flat'].toolTip()
+    assert 'nearby exposure' in dialog.folders['dark'].toolTip()
     dialog.hdr_mode.setCurrentIndex(1)
     assert dialog.hdr_mode.currentData() == 'scientific'
     dialog.hdr_mode.setCurrentIndex(2)
@@ -1976,6 +1980,16 @@ def test_progress_names_stage_and_reports_current_activity(app, tmp_path):
     def feed(text):
         window.process = SimpleNamespace(readAllStandardOutput=lambda: text.encode())
         window.read_process()
+    feed('CORONAHDR_STAGE prepare\nLoading bias calibration frames: 2/5 frames — bias.nef\n')
+    assert 'Loading bias calibration frames' in window.status.text()
+    assert window.progress.value() == 2 and window.progress.maximum() == 5
+    feed('Building dark master 2/3: 128/4000 rows\n')
+    assert 'Building dark master 2/3' in window.status.text()
+    assert window.progress.value() == 128 and window.progress.maximum() == 4000
+    assert window.progress.format() == '%v / %m rows'
+    feed('Normalizing flat master: 3/4 components — G1\n')
+    assert 'Normalizing flat master' in window.status.text()
+    assert window.progress.format() == '%v / %m components'
     feed('CORONAHDR_STAGE prepare\nPrepared full field 12/26: light.nef\n')
     assert 'Step 1 of 4' in window.status.text()
     assert window.progress.value() == 12 and window.progress.maximum() == 26
@@ -2216,6 +2230,7 @@ def test_performance_bar_tracks_worker_and_resets_rates(app, tmp_path, monkeypat
     from coronahdr import desktop_performance as module
     window = CoronaWindow()
     bar = window.performance
+    monkeypatch.setattr(module.os, 'cpu_count', lambda: 24)
     next(a for a in bar.choices.actions() if a.data() == 'balanced').setChecked(True)
     bar.record.setChecked(True)
     env = QProcessEnvironment()
@@ -2233,7 +2248,7 @@ def test_performance_bar_tracks_worker_and_resets_rates(app, tmp_path, monkeypat
     now[0] = 2.
     bar.frame('Rotation')
     bar.refresh()
-    assert '250%' in bar.text() and '3.00 GiB' in bar.text() and '30.0 frames/min' in bar.text()
+    assert '10.4% (2.5/24 cores)' in bar.text() and '3.00 GiB' in bar.text() and '30.0 frames/min' in bar.text()
     bar.advance('Integrate', 100, 'rows')
     bar.refresh()
     assert 'Speed —' in bar.text()

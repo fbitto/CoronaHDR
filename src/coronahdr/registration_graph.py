@@ -51,6 +51,7 @@ def solve_translations(auxiliaries, reference, factor, max_shift, bridges=True, 
     failures, edges, attempts = {}, {}, []
     surfaces = {}
     pending = set(range(n))-{reference}
+    print(f'Registering translations: {len(solved)}/{n} frames', flush=True)
     while pending:
         progress = False
         for child in sorted(pending, key=lambda i: abs(np.log(auxiliaries[i].scale/auxiliaries[reference].scale))):
@@ -101,6 +102,7 @@ def solve_translations(auxiliaries, reference, factor, max_shift, bridges=True, 
             for candidate, *_ in candidates:
                 surfaces.pop((candidate, child), None)
             pending.remove(child)
+            print(f'Registering translations: {len(solved)}/{n} frames — frame {child}', flush=True)
             progress = True
         if not progress:
             break
@@ -111,6 +113,7 @@ def qualify_radiometry(auxiliaries, solved, metrics, reference, factor, attempts
     """Recheck each composed transform against unmodified reference radiance."""
     rejected, checks = [], {}
     accepted = {reference: solved[reference]}
+    print(f'Checking reference radiometry: 1/{len(solved)} frames', flush=True)
     for index, displacement in solved.items():
         if index == reference:
             continue
@@ -131,4 +134,5 @@ def qualify_radiometry(auxiliaries, solved, metrics, reference, factor, attempts
             accepted[index] = displacement
         else:
             rejected.append(dict(index=index, reason='Reference-level radiometric disagreement', diagnostic=check))
+        print(f'Checking reference radiometry: {len(checks)+1}/{len(solved)} frames — frame {index}', flush=True)
     return accepted, rejected, checks
