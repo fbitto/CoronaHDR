@@ -637,8 +637,10 @@ def run_disk_manifest(recipe, base, output, *, prepare_only=False):
         return result
 
     workers = workers_for('registration inputs', len(requested), 512 << 20)
-    for index, auxiliary in zip(requested, ordered_map(register_input, requested, workers)):
+    print(f'Prepared registration input 0/{len(requested)}', flush=True)
+    for completed, (index, auxiliary) in enumerate(zip(requested, ordered_map(register_input, requested, workers)), 1):
         auxiliaries[index] = auxiliary
+        print(f'Prepared registration input {completed}/{len(requested)}', flush=True)
     ranking = []
     if prepare_only and options.get('reference_mode') and not options.get('rigid_review'):
         from .reference_choice import rank_frames, choose

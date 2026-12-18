@@ -1878,6 +1878,36 @@ def test_open_standalone_hdr_image_without_settings(app, tmp_path, monkeypatch):
     window.close()
 
 
+def test_elapsed_time_advances_without_worker_output(app, tmp_path, monkeypatch):
+    import coronahdr.desktop as desktop
+    from PySide6.QtTest import QSignalSpy
+
+    class SilentProcess(QProcess):
+        def start(self, *args):
+            pass
+
+    monkeypatch.setattr(desktop, 'QProcess', SilentProcess)
+    window = CoronaWindow()
+    window.job_path = tmp_path/'job.json'
+    window.job = dict(destination=str(tmp_path/'result'))
+    window.launch_job()
+    window.show_activity('Preparing registration inputs', 1, 10, 'frames')
+    status = window.status.text()
+    initial = window.elapsed_label.text()
+    tick = QSignalSpy(window.elapsed_timer.timeout)
+    try:
+        assert tick.wait(3000)
+        assert window.elapsed_label.text() != initial
+        assert window.status.text() == status
+        assert window.progress.value() == 1
+        window.finish_job({'status': 'failed'}, 1)
+        assert not window.elapsed_timer.isActive()
+        assert window.elapsed_label.isHidden()
+    finally:
+        window.performance.stop()
+        window.close()
+
+
 def test_main_actions_fit_at_minimum_window_size(app):
     window = CoronaWindow()
     window.resize(960, 700)
@@ -2186,3 +2216,48 @@ def test_performance_bar_tracks_worker_and_resets_rates(app, tmp_path, monkeypat
     bar.stop()
     assert bar.isHidden() and not bar.timer.isActive() and bar.choices.isEnabled()
     window.close()
+
+
+def test_registration_input_progress_updates_live_performance(app, tmp_path):
+    from PySide6.QtCore import QEventLoop, QProcessEnvironment, QTimer
+
+    window = CoronaWindow()
+    window.job_path = tmp_path/'job.json'
+    window.process = QProcess(window)
+    bar = window.performance
+    environment = QProcessEnvironment.systemEnvironment()
+    bar.start(window.process, environment, window.job_path)
+    window.process.setProcessEnvironment(environment)
+    window.process.readyReadStandardOutput.connect(window.read_process)
+    readings = []
+    bar.timer.timeout.connect(lambda: readings.append(bar.text()))
+    script = '''import time
+print('Prepared registration input 0/6', flush=True)
+time.sleep(3)
+memory = bytearray(64 << 20)
+memory[::4096] = bytes([1]) * (len(memory) // 4096)
+for i in range(1, 7):
+    end = time.monotonic() + 0.6
+    while time.monotonic() < end:
+        pass
+    print(f'Prepared registration input {i}/6', flush=True)
+'''
+    loop = QEventLoop()
+    window.process.finished.connect(loop.quit)
+    window.process.start(sys.executable, ['-u', '-c', script])
+    QTimer.singleShot(15000, loop.quit)
+    try:
+        loop.exec()
+        assert window.process.state() == QProcess.ProcessState.NotRunning
+        assert window.progress.value() == 6
+        assert any('frames/min' in reading for reading in readings)
+        assert len({reading.split('RAM ')[1].split('    ')[0] for reading in readings
+                    if 'RAM —' not in reading}) >= 2
+        assert len({reading.split('CPU ')[1].split('    ')[0] for reading in readings
+                    if 'CPU —' not in reading}) >= 2
+    finally:
+        if window.process.state() != QProcess.ProcessState.NotRunning:
+            window.process.kill()
+            window.process.waitForFinished(5000)
+        bar.stop()
+        window.close()

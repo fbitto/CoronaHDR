@@ -423,6 +423,14 @@ class CoronaWindow(QMainWindow):
         self.status = QLabel('Load a completed disk-backed run and its reviewed geometry.')
         self.status.setWordWrap(False)
         self.status.setProperty('role', 'status')
+        self.elapsed_label = QLabel('00:00')
+        self.elapsed_label.setProperty('role', 'status')
+        self.elapsed_label.setToolTip('Elapsed time since processing started.')
+        self.elapsed_label.hide()
+        self.elapsed_timer = QTimer(self)
+        self.elapsed_timer.setInterval(1000)
+        self.elapsed_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self.elapsed_timer.timeout.connect(self.update_elapsed)
         self.warnings = []
         self.warning_panel = QLabel()
         self.warning_panel.setWordWrap(True)
@@ -526,6 +534,7 @@ class CoronaWindow(QMainWindow):
         splitter.setToolTip('Drag the divider to resize the controls and image preview.')
         splitter.handle(1).setToolTip('Drag to resize the controls and image preview.')
         self.setCentralWidget(splitter)
+        self.statusBar().addWidget(self.elapsed_label)
         self.statusBar().addWidget(self.status, 1)
         self.statusBar().addPermanentWidget(self.progress)
         self.statusBar().addPermanentWidget(self.cancel_button)
@@ -950,8 +959,15 @@ class CoronaWindow(QMainWindow):
         self.open_button.setEnabled(False)
         self.diagnostics_button.hide()
         self.status.setText('Processing in the background. You may cancel safely.')
+        self.update_elapsed()
+        self.elapsed_label.show()
+        self.elapsed_timer.start()
         flags = ['-I', '-B'] if sys.flags.isolated else []
         self.process.start(sys.executable, [*flags, '-X', 'utf8', '-u', '-m', 'coronahdr.desktop_jobs', str(self.job_path)])
+
+    def update_elapsed(self):
+        minutes, seconds = divmod(int(time.monotonic() - self.started_at), 60)
+        self.elapsed_label.setText(f'{minutes:02d}:{seconds:02d}')
 
     def show_activity(self, text, completed=None, total=None, unit=None):
         if unit == 'frames' and completed is None:
@@ -962,9 +978,6 @@ class CoronaWindow(QMainWindow):
         if self.current_stage is not None:
             names = [name for _, name in self.stage_names]
             prefix = f'Step {self.current_stage+1} of {len(names)} — {names[self.current_stage]}: '
-        if hasattr(self, 'started_at'):
-            minutes, seconds = divmod(int(time.monotonic() - self.started_at), 60)
-            prefix = f'{minutes:02d}:{seconds:02d}  ' + prefix
         self.status.setText(prefix + text)
         if completed is None or total is None or total <= 0:
             self.progress.setRange(0, 0)
@@ -1139,10 +1152,14 @@ class CoronaWindow(QMainWindow):
                 self.active_hdr_mode = line.removeprefix('Starting ').removesuffix(' HDR')
                 self.show_activity(f'Preparing {self.active_hdr_mode} processing…')
             frame_match = re.search(r'Prepared full field (\d+)/(\d+)', line)
+            registration_match = re.search(r'Prepared registration input (\d+)/(\d+)', line)
             row_match = re.search(r'HDR rows \d+:(\d+) of (\d+)', line)
             matching = re.search(r'(Empirical match|Feathering frame|Checking recovery) (\d+)/(\d+)', line)
             if matching:
                 self.show_activity(matching[1], int(matching[2]), int(matching[3]), 'frames')
+            elif registration_match:
+                self.show_activity('Preparing registration inputs', int(registration_match[1]),
+                                   int(registration_match[2]), 'frames')
             elif frame_match:
                 done, total = int(frame_match[1]), int(frame_match[2])
                 if done == total:
@@ -1293,6 +1310,8 @@ class CoronaWindow(QMainWindow):
         self.finish_job(task.job, self.process.exitCode())
 
     def finish_job(self, job, exit_code):
+        self.elapsed_timer.stop()
+        self.elapsed_label.hide()
         self.progress.setRange(0, 100)
         if job['status'] != 'completed':
             self.timeline.hide()
@@ -1364,6 +1383,8 @@ class CoronaWindow(QMainWindow):
     def process_error(self, error):
         if error == QProcess.ProcessError.FailedToStart:
             self.performance.stop()
+            self.elapsed_timer.stop()
+            self.elapsed_label.hide()
             self.progress.setRange(0, 100)
             self.progress.setFormat('Failed')
             self.progress.setValue(0)
