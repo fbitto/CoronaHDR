@@ -1061,6 +1061,9 @@ class CoronaWindow(QMainWindow):
             if transfer:
                 self.storage_progress(transfer)
                 continue
+            if match := re.fullmatch(r'CORONAHDR_WORKER_PID ([1-9]\d*)', line):
+                self.performance.set_worker_pid(int(match[1]))
+                continue
             if line.startswith(('CORONAHDR_DECISION ', 'CORONAHDR_SELECTION_REVIEW ',
                                 'CORONAHDR_FRAME_REVIEW ', 'CORONAHDR_REFERENCE')):
                 self.storage_watch.stop()

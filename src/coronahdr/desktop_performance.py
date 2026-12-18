@@ -22,6 +22,7 @@ class PerformanceBar(QLabel):
         self.timer.setInterval(1000)
         self.timer.timeout.connect(self.refresh)
         self.process = None
+        self.worker_pid = None
         self.last = self.progress = self.rate = None
         self.report = None
         settings = QSettings('CoronaHDR', 'CoronaHDR')
@@ -55,6 +56,7 @@ class PerformanceBar(QLabel):
 
     def start(self, process, environment, job_path):
         self.process = process
+        self.worker_pid = None
         self.mode = self.choices.checkedAction().data()
         environment.insert('CORONAHDR_PERFORMANCE', self.mode)
         environment.insert('CORONAHDR_PROFILE', '1' if self.record.isChecked() else '0')
@@ -70,6 +72,7 @@ class PerformanceBar(QLabel):
     def stop(self):
         self.timer.stop()
         self.process = None
+        self.worker_pid = None
         self.choices.setEnabled(True)
         self.record.setEnabled(True)
         self.hide()
@@ -79,6 +82,11 @@ class PerformanceBar(QLabel):
             self.frame_count = 0
         self.frame_count += 1
         self.advance(operation, self.frame_count, 'frames')
+
+    def set_worker_pid(self, pid):
+        if self.worker_pid != pid:
+            self.worker_pid = pid
+            self.last = None
 
     def advance(self, operation, completed=None, unit=None):
         """Compare counters only within one stage, never across files or phases."""
@@ -97,7 +105,7 @@ class PerformanceBar(QLabel):
         self.progress = operation, completed, now
 
     def refresh(self):
-        if self.process is None or not (pid := self.process.processId()):
+        if self.process is None or not (pid := self.worker_pid or self.process.processId()):
             return
         now = time.monotonic()
         cpu = ram = speed = '—'

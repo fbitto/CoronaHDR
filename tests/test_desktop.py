@@ -2267,7 +2267,8 @@ def test_registration_input_progress_updates_live_performance(app, tmp_path):
     window.process.readyReadStandardOutput.connect(window.read_process)
     readings = []
     bar.timer.timeout.connect(lambda: readings.append(bar.text()))
-    script = '''import time
+    script = '''import os, time
+print(f'CORONAHDR_WORKER_PID {os.getpid()}', flush=True)
 print('Prepared registration input 0/6', flush=True)
 time.sleep(3)
 memory = bytearray(64 << 20)
@@ -2280,11 +2281,16 @@ for i in range(1, 7):
 '''
     loop = QEventLoop()
     window.process.finished.connect(loop.quit)
-    window.process.start(sys.executable, ['-u', '-c', script])
+    # A launcher may wait on the actual Python worker, as on Windows.
+    launcher = 'import subprocess, sys; raise SystemExit(subprocess.call([sys.executable, "-u", "-c", sys.argv[1]]))'
+    window.process.start(sys.executable, ['-u', '-c', launcher, script])
+    assert window.process.waitForStarted(5000)
+    launcher_pid = window.process.processId()
     QTimer.singleShot(15000, loop.quit)
     try:
         loop.exec()
         assert window.process.state() == QProcess.ProcessState.NotRunning
+        assert bar.worker_pid and bar.worker_pid != launcher_pid
         assert window.progress.value() == 6
         assert any('frames/min' in reading for reading in readings)
         assert len({reading.split('RAM ')[1].split('    ')[0] for reading in readings

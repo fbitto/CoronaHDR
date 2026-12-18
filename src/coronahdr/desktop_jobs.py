@@ -698,6 +698,7 @@ def main():
     except BlockingIOError:
         raise SystemExit('This job is already processing') from None
     job = json.loads(path.read_text())
+    print(f'CORONAHDR_WORKER_PID {os.getpid()}', flush=True)
     if os.name == 'nt':
         from threading import Thread
         Thread(target=_watch_cancel, args=(path.with_suffix('.cancel'),), daemon=True).start()
