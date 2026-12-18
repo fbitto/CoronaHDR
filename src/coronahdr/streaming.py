@@ -551,7 +551,7 @@ def prepare_disk_inputs(recipe, base, work, rows):
     first = next(lights)
     pixels = int(np.prod(first[1].data.shape[:2]))
     task_bytes = pixels*64 + (256 << 20)
-    workers = workers_for('light preparation', len(recipe['frames']), task_bytes, cap=2)
+    workers = workers_for('light preparation', len(recipe['frames']), task_bytes)
     from itertools import chain
     inputs = chain([first], lights)
     del first

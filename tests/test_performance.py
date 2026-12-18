@@ -12,7 +12,7 @@ def test_detector_workers_obey_memory_cpu_and_work_limits(monkeypatch):
     else:
         monkeypatch.setattr(os, 'sysconf', lambda key: {'SC_PHYS_PAGES': 24*1024**3//4096, 'SC_PAGE_SIZE': 4096}[key])
     monkeypatch.setattr(performance, 'available_memory', lambda: 16*1024**3)
-    assert detector_workers((3728, 5600), 26) == 2
+    assert detector_workers((3728, 5600), 26) == 3
     assert detector_workers((5000, 7300), 63) == 1
     assert detector_workers((96, 96), 1) == 1
     monkeypatch.setattr(performance, 'available_memory', lambda: 1024**3)
@@ -60,16 +60,30 @@ def test_preset_limits_and_low_memory_fallback(monkeypatch):
     from coronahdr import performance
     monkeypatch.setattr(os, 'cpu_count', lambda: 10)
     monkeypatch.setattr(performance, 'available_memory', lambda: 10_000)
-    for mode, matching, integration, memory in [('automatic', 4, 8, 3), ('balanced', 4, 5, 2),
-                                                ('maximum', 6, 8, 3), ('unknown', 4, 8, 3)]:
+    for mode, matching, integration, memory in [('automatic', 9, 8, 3), ('balanced', 5, 5, 2),
+                                                ('maximum', 9, 9, 3), ('unknown', 9, 8, 3)]:
         monkeypatch.setenv('CORONAHDR_PERFORMANCE', mode)
         assert performance.workers_for('matching', 20, 100) == matching
         assert performance.workers_for('integration', 20, 100, cap=8) == integration
         assert performance.workers_for('test', 20, 2000) == memory
-        assert performance.workers_for('light preparation', 20, 100, cap=2) == 2
+        assert performance.workers_for('test', 20, 100, cap=2) == 2
     monkeypatch.setattr(performance, 'available_memory', lambda: None)
     monkeypatch.setenv('CORONAHDR_PERFORMANCE', 'maximum')
     assert performance.workers_for('matching', 20, 100) == 1
+
+
+def test_parallel_stages_use_cpu_and_memory_budgets(monkeypatch):
+    from coronahdr import performance
+    monkeypatch.setattr(os, 'cpu_count', lambda: 24)
+    monkeypatch.setattr(performance, 'available_memory', lambda: 48 << 30)
+    for mode, cpu, defect, integration in [('automatic', 23, 3, 8), ('balanced', 12, 3, 8),
+                                            ('maximum', 23, 23, 23)]:
+        monkeypatch.setenv('CORONAHDR_PERFORMANCE', mode)
+        for stage in ('lunar masks', 'matching', 'recovery', 'feather', 'visual registration'):
+            assert performance.workers_for(stage, 30, 512 << 20) == cpu
+            assert performance.workers_for(stage, 30, 4 << 30) == (4 if mode == 'balanced' else 7)
+        assert performance.workers_for('defect preparation', 30, 512 << 20, cap=3) == defect
+        assert performance.workers_for('integration', 30, 512 << 20, cap=8) == integration
 
 
 def test_registration_input_workers_scale_with_system_resources(monkeypatch):
@@ -89,3 +103,23 @@ def test_registration_input_workers_scale_with_system_resources(monkeypatch):
     monkeypatch.setattr(os, 'cpu_count', lambda: 1)
     monkeypatch.setattr(performance, 'available_memory', lambda: 48 << 30)
     assert performance.workers_for('registration inputs', 30, task_bytes) == 1
+
+
+def test_light_preparation_workers_scale_with_image_size_and_resources(monkeypatch):
+    from coronahdr import performance
+    monkeypatch.setattr(os, 'cpu_count', lambda: 24)
+    monkeypatch.setattr(performance, 'available_memory', lambda: 48 << 30)
+    small = 24_000_000*64 + (256 << 20)
+    large = 48_000_000*64 + (256 << 20)
+    for mode, small_workers, large_workers in [('automatic', 17, 9), ('balanced', 11, 6),
+                                                ('maximum', 17, 9)]:
+        monkeypatch.setenv('CORONAHDR_PERFORMANCE', mode)
+        assert performance.workers_for('light preparation', 30, small) == small_workers
+        assert performance.workers_for('light preparation', 30, large) == large_workers
+        assert performance.workers_for('light preparation', 3, small) == 3
+    monkeypatch.setattr(os, 'cpu_count', lambda: 4)
+    assert performance.workers_for('light preparation', 30, small) == 3
+    monkeypatch.setattr(performance, 'available_memory', lambda: 2 << 30)
+    assert performance.workers_for('light preparation', 30, small) == 1
+    monkeypatch.setattr(performance, 'available_memory', lambda: None)
+    assert performance.workers_for('light preparation', 30, small) == 1

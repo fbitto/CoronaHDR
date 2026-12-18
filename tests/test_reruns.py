@@ -11,7 +11,7 @@ from coronahdr.aesthetic import feather_reliability
 
 def test_resource_limits(monkeypatch):
     monkeypatch.setattr(performance.os, 'cpu_count', lambda: 10)
-    for available, expected in [(None, 1), (100, 1), (500, 2), (2000, 4)]:
+    for available, expected in [(None, 1), (100, 1), (500, 2), (2000, 9)]:
         monkeypatch.setattr(performance, 'available_memory', lambda: available)
         assert performance.workers_for('test', 20, 100, shared=100) == expected
     monkeypatch.setattr(performance.os, 'cpu_count', lambda: 2)

@@ -1,6 +1,5 @@
 """Create an AEL-style visual registration review from prepared camera frames."""
 from dataclasses import replace
-from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 
@@ -85,7 +84,7 @@ def write_review(source, output, *, indices=None, settings=RotationSettings(), t
     swap = np.array([[0.,1.,0.],[1.,0.,0.],[0.,0.,1.]])
     poses, metrics, edges, rejected, candidates = {}, {}, [], [], {}
     workers = workers_for('visual registration', len(requested),
-                          reference.data.size*128 + (256 << 20), cap=3)
+                          reference.data.size*128 + (256 << 20))
     print(f'Visual registration workers: {workers}', flush=True)
     def pose(xy):
         affine = np.vstack([xy,[0.,0.,1.]])
@@ -270,71 +269,70 @@ def write_review(source, output, *, indices=None, settings=RotationSettings(), t
             stream.write(json.dumps(review, indent=2, allow_nan=False)+'\n')
         return output
 
-    with ThreadPoolExecutor(max_workers=workers) as executor:
-        for index, result in zip(requested, executor.map(fit, requested)):
+    for index, result in zip(requested, ordered_map(fit, requested, workers)):
+        if 'error' in result:
+            reason = result['error']
+            rejected.append(dict(index=index, reason=reason))
+            edges.append(dict(parent=ref, child=index, accepted=False, reason=reason))
+            print(f'Direct visual alignment failed for frame {index}: {reason}', flush=True)
+            continue
+        matrix, quality, check = result['matrix'], result['quality'], result['check']
+        if quality['status'] != 'registered' or not check['passed']:
+            if index == ref:
+                raise ValueError('AEL-style reference registration did not pass its checks')
+            reason = (f'held-out correlation {quality["heldout_correlation"]:.3f} (minimum 0.650), '
+                      f'rotation {quality["angle_deg"]:.3f}° (maximum absolute {settings.max_angle:.3f}°)')
+            if not check['passed']:
+                reason += ('; independent rigid check: ' + (check.get('reason') or
+                    f'{check["disagreement_native_px"]:.3f} native pixels disagreement (maximum {min(4., check_factor):.3f})'))
+            candidates[index] = (matrix, quality, reason)
+            print(f'AEL-style visual registration {index+1}/{len(frames)}: candidate — {reason}', flush=True)
+            continue
+        poses[str(index)] = matrix.tolist()
+        metrics[str(index)] = dict(path=[index] if index == ref else [index, ref],
+            reference=index == ref, matrix_yx=matrix.tolist(), **quality)
+        if index != ref:
+            edges.append(dict(parent=ref, child=index, accepted=True, quality=quality))
+        print(f'AEL-style visual registration {index+1}/{len(frames)}: accepted', flush=True)
+    # Only direct, automatically accepted poses may anchor a second edge.
+    # Group by parent so release_pages never closes a shared active memmap.
+    groups = {}
+    for index in requested:
+        if str(index) in poses:
+            continue
+        parent = bridge_parent(report['inputs'], index, ref, poses)
+        if parent is not None:
+            groups.setdefault(parent, []).append(index)
+    for parent, children in groups.items():
+        print(f'Trying {len(children)} visual alignments via frame {parent}', flush=True)
+        target = auxiliary(parent)
+        target_valid = valid_mask(target)
+        audit = auxiliary(parent, check_factor)
+        def retry(index):
+            return fit(index, parent, target, target_valid, audit)
+        for index, result in zip(children, ordered_map(retry, children, workers)):
             if 'error' in result:
-                reason = result['error']
-                rejected.append(dict(index=index, reason=reason))
-                edges.append(dict(parent=ref, child=index, accepted=False, reason=reason))
-                print(f'Direct visual alignment failed for frame {index}: {reason}', flush=True)
+                edges.append(dict(parent=parent, child=index, accepted=False, reason=result['error']))
+                print(f'Bridge {index} via {parent}: {result["error"]}', flush=True)
                 continue
-            matrix, quality, check = result['matrix'], result['quality'], result['check']
-            if quality['status'] != 'registered' or not check['passed']:
-                if index == ref:
-                    raise ValueError('AEL-style reference registration did not pass its checks')
-                reason = (f'held-out correlation {quality["heldout_correlation"]:.3f} (minimum 0.650), '
-                          f'rotation {quality["angle_deg"]:.3f}° (maximum absolute {settings.max_angle:.3f}°)')
-                if not check['passed']:
-                    reason += ('; independent rigid check: ' + (check.get('reason') or
-                        f'{check["disagreement_native_px"]:.3f} native pixels disagreement (maximum {min(4., check_factor):.3f})'))
-                candidates[index] = (matrix, quality, reason)
-                print(f'AEL-style visual registration {index+1}/{len(frames)}: candidate — {reason}', flush=True)
+            quality = result['quality']
+            matrix = np.asarray(poses[str(parent)]) @ result['matrix']
+            total = float(np.degrees(np.arctan2(-matrix[0,1], matrix[0,0])))
+            if quality['status'] != 'registered' or not result['check']['passed'] or abs(total) > settings.max_angle:
+                reason = f'Failed intermediate alignment checks (total rotation {total:.3f}°)'
+                edges.append(dict(parent=parent, child=index, accepted=False, quality=quality, reason=reason))
+                print(f'Bridge {index} via {parent}: {reason}', flush=True)
                 continue
+            direct = candidates.pop(index, None)
+            if direct:
+                edges.append(dict(parent=ref, child=index, accepted=False, reason=direct[2], quality=direct[1]))
+            rejected = [item for item in rejected if item['index'] != index]
             poses[str(index)] = matrix.tolist()
-            metrics[str(index)] = dict(path=[index] if index == ref else [index, ref],
-                reference=index == ref, matrix_yx=matrix.tolist(), **quality)
-            if index != ref:
-                edges.append(dict(parent=ref, child=index, accepted=True, quality=quality))
-            print(f'AEL-style visual registration {index+1}/{len(frames)}: accepted', flush=True)
-        # Only direct, automatically accepted poses may anchor a second edge.
-        # Group by parent so release_pages never closes a shared active memmap.
-        groups = {}
-        for index in requested:
-            if str(index) in poses:
-                continue
-            parent = bridge_parent(report['inputs'], index, ref, poses)
-            if parent is not None:
-                groups.setdefault(parent, []).append(index)
-        for parent, children in groups.items():
-            print(f'Trying {len(children)} visual alignments via frame {parent}', flush=True)
-            target = auxiliary(parent)
-            target_valid = valid_mask(target)
-            audit = auxiliary(parent, check_factor)
-            def retry(index):
-                return fit(index, parent, target, target_valid, audit)
-            for index, result in zip(children, executor.map(retry, children)):
-                if 'error' in result:
-                    edges.append(dict(parent=parent, child=index, accepted=False, reason=result['error']))
-                    print(f'Bridge {index} via {parent}: {result["error"]}', flush=True)
-                    continue
-                quality = result['quality']
-                matrix = np.asarray(poses[str(parent)]) @ result['matrix']
-                total = float(np.degrees(np.arctan2(-matrix[0,1], matrix[0,0])))
-                if quality['status'] != 'registered' or not result['check']['passed'] or abs(total) > settings.max_angle:
-                    reason = f'Failed intermediate alignment checks (total rotation {total:.3f}°)'
-                    edges.append(dict(parent=parent, child=index, accepted=False, quality=quality, reason=reason))
-                    print(f'Bridge {index} via {parent}: {reason}', flush=True)
-                    continue
-                direct = candidates.pop(index, None)
-                if direct:
-                    edges.append(dict(parent=ref, child=index, accepted=False, reason=direct[2], quality=direct[1]))
-                rejected = [item for item in rejected if item['index'] != index]
-                poses[str(index)] = matrix.tolist()
-                metrics[str(index)] = dict(quality, path=[index, parent, ref], reference=False,
-                    matrix_yx=matrix.tolist(), edge_angle_deg=quality['angle_deg'], angle_deg=total)
-                edges.append(dict(parent=parent, child=index, accepted=True, quality=quality,
-                                  matrix_yx=result['matrix'].tolist()))
-                print(f'Bridge {index} via {parent}: accepted, total {total:.3f}°', flush=True)
+            metrics[str(index)] = dict(quality, path=[index, parent, ref], reference=False,
+                matrix_yx=matrix.tolist(), edge_angle_deg=quality['angle_deg'], angle_deg=total)
+            edges.append(dict(parent=parent, child=index, accepted=True, quality=quality,
+                              matrix_yx=result['matrix'].tolist()))
+            print(f'Bridge {index} via {parent}: accepted, total {total:.3f}°', flush=True)
     reasons = {entry['index']: entry['reason'] for entry in rejected}
     def accepted_reason(index):
         path = metrics.get(str(index), {}).get('path', [])

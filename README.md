@@ -318,9 +318,9 @@ Choose **More → Performance** before starting or resuming a stack. The app rem
 |---|---|
 | **Automatic** | Default. Adapts the worker count to the processing stage, available memory and image dimensions. |
 | **Balanced** | When using other applications. Limits parallel frame workers to half the logical cores, with a minimum of one, and budgets up to 40% of available memory for these tasks. |
-| **Maximum** | When stacking is the priority. Allows up to six workers for exposure matching and four for visual registration. Memory limits and pressure checks still apply. More workers may give little benefit on a busy drive. |
+| **Maximum** | When stacking is the priority. Removes the additional concurrency caps for defect preparation and integration. Memory limits and pressure checks still apply. More workers may give little benefit on a busy drive. |
 
-Registration input workers scale with the number of frames, logical cores and available memory. Automatic and Maximum leave one logical core free and budget up to 60% of available RAM. Balanced leaves half the logical cores free and budgets up to 40%. Each worker is budgeted 512 MiB.
+Independent frame workers scale with the number of frames, logical cores and available memory. Automatic and Maximum leave one logical core free and budget up to 60% of available RAM. Balanced leaves half the logical cores free and budgets up to 40%. Detector scans have a separate, stricter memory budget of up to 25% of total RAM and 50% of available RAM (40% in Balanced). Automatic and Balanced cap defect preparation at three workers and integration at eight to limit concurrent disk access. Light preparation budgets 64 bytes per image pixel plus 256 MiB per worker, and registration inputs budget 512 MiB per worker.
 
 During processing, the live panel shows the stack worker’s CPU use, resident RAM and speed. **100% CPU** means one fully occupied core. The speed switches between frames per minute, rows per second and file transfer rate. A dash means there are too few recent measurements. The panel updates once per second without requiring a profile. Memory uses binary units (1 GiB = 1,024 MiB). Compare elapsed time for the same stage and inputs when trying a different preset. Higher CPU use alone does not tell you whether the stack finished sooner.
 

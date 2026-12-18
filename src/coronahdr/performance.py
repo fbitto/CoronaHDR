@@ -22,7 +22,7 @@ from . import profiling
 PRESETS = {
     'automatic': 'Adapt worker counts to available memory, image size and processing stage.',
     'balanced': 'Use at most half the logical cores and a smaller memory budget to leave room for other apps.',
-    'maximum': 'Allow extra workers for registration and exposure matching when memory permits. Large images can still run serially.',
+    'maximum': 'Allow extra workers for defect preparation and integration when memory permits. Large images can still run serially.',
 }
 
 
@@ -82,7 +82,7 @@ def detector_workers(shape, count, cfa=False):
         # CFA scans process one quarter-resolution phase at a time.
         per_frame = max(pixels*(80 if cfa else 96), 1)
         budget = min(int(memory*.25), int(available*(.4 if preset() == 'balanced' else .5)))
-        return max(1, min(2, count, _cpu_limit(), budget//per_frame))
+        return max(1, min(count, _cpu_limit(), budget//per_frame))
     except (OSError, ValueError, KeyError, TypeError):
         return 1
 
@@ -115,16 +115,13 @@ def _timing(name):
               f'input_blocks={usage.ru_inblock-before.ru_inblock}, output_blocks={usage.ru_oublock-before.ru_oublock}', flush=True)
 
 
-def workers_for(name, count, task_bytes, cap=4, shared=0):
+def workers_for(name, count, task_bytes, cap=None, shared=0):
     """Leave a core and at least 40% of currently available RAM for other work."""
     available = available_memory()
     mode = preset()
     cpu_limit = _cpu_limit()
-    if name == 'registration inputs':
+    if cap is None or (mode == 'maximum' and name in ('defect preparation', 'integration')):
         cap = cpu_limit
-    elif mode == 'maximum':
-        cap = {'matching': 6, 'recovery': 6,
-               'visual registration': 4}.get(name, cap)
     budget = (available or 0)*(2 if mode == 'balanced' else 3)//5 - shared
     workers = max(1, min(count, cap, cpu_limit, budget//max(1, task_bytes)))
     profiling.workers(name, workers)
