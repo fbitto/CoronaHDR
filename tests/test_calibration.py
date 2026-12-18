@@ -129,3 +129,25 @@ def test_flat_optical_configuration_is_checked_without_restricting_bias():
     bias = master(np.full((64, 64), 100.), 'bias', exposure_s=0., aperture=3.5, focal_length_mm=16.)
     result, _ = calibrate(source, bias=bias)
     assert np.all(result == 200.)
+
+
+def test_confirmed_dark_temperature_group_preserves_measured_checks():
+    data = np.full((64, 64), 100.)
+    group = dict(confirmed_dark_temperature_group='confirmed-acquisition')
+    unknown = sensor(data, 'dark', **group)
+    unknown.metadata.pop('temperature_c')
+    measured = sensor(data, 'dark', **group)
+    dark = build_master([unknown, measured], 'dark')
+    light = sensor(data + 200, **group)
+    light.metadata.pop('temperature_c')
+    result, metadata = calibrate(light, dark=dark)
+    np.testing.assert_allclose(result, 200.)
+    assert any('user confirmed matching dark temperature' in step for step in metadata['calibration_steps'])
+    with pytest.raises(ValueError, match='temperature'):
+        calibrate(sensor(data, temperature_c=13., **group), dark=dark)
+    with pytest.raises(ValueError, match='temperature'):
+        calibrate(sensor(data, temperature_c=None), dark=dark)
+    with pytest.raises(ValueError, match='temperature'):
+        build_master([unknown, measured, sensor(data, 'dark', temperature_c=13., **group)], 'dark')
+    with pytest.raises(ValueError, match='exposure'):
+        calibrate(sensor(data, exposure_s=3., **group), dark=dark)

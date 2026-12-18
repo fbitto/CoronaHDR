@@ -10,7 +10,7 @@ import numpy as np
 from scipy.ndimage import map_coordinates
 from .model import Frame
 from .sensor import SensorFrame, phase_tile, PHASES
-from .calibration import Master, build_master, subtract_detector, select_dark
+from .calibration import Master, build_master, subtract_detector, select_dark, dark_group_key
 from .prepare import prepare_light
 from .io import write_image
 
@@ -506,7 +506,7 @@ def prepare_disk_inputs(recipe, base, work, rows):
             release_pages(inputs[-1])
         groups = {}
         for frame in inputs:
-            key = (frame.metadata['exposure_s'], frame.metadata.get('temperature_c'), frame.metadata.get('dark_contains_bias')) if role in ('dark', 'dark_flat') else None
+            key = dark_group_key(frame) if role in ('dark', 'dark_flat') else None
             groups.setdefault(key, []).append(frame)
         if not groups:
             raise ValueError(f'Empty {role} calibration list')

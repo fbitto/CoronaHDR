@@ -90,6 +90,51 @@ def camera_identity(camera_family, paths, metadata):
     return f'{model} unverified acquisition {uuid4().hex}', warning
 
 
+def confirm_dark_temperatures(items, metadata_by_path=None):
+    """Record an acquisition-specific temperature assumption without inventing a reading."""
+    from uuid import uuid4
+    from .decisions import ask
+
+    warnings = []
+    for role, target in (('dark', 'light'), ('dark_flat', 'flat')):
+        if not items.get(role):
+            continue
+        if not items.get(target):
+            raise ValueError(f'{role} supplied without {target} frames')
+        pair = items[role] + items[target]
+        groups = {item['overrides'].get('confirmed_dark_temperature_group') for item in pair}
+        if len(groups) == 1 and None not in groups:
+            continue  # Previously confirmed and saved in the acquisition recipe.
+        temperatures = []
+        for item in pair:
+            path = Path(item['path'])
+            metadata = dict(metadata_by_path[path] if metadata_by_path is not None else camera_exif(path))
+            sidecar = path.with_suffix(path.suffix + '.json')
+            if sidecar.exists():
+                metadata.update(json.loads(sidecar.read_text()))
+            metadata.update(item['overrides'])
+            temperature = metadata.get('temperature_c')
+            if temperature is not None and (not isinstance(temperature, (int, float)) or not np.isfinite(temperature)):
+                raise ValueError(f'{path}: invalid declared temperature_c')
+            temperatures.append(temperature)
+        if all(value is not None for value in temperatures):
+            continue
+        warning = (f'Sensor temperature is unavailable for {role} or {target} frames. '
+                   'Dark correction depends on temperature. Confirm only if the frames were captured '
+                   'under matching sensor temperature conditions. Missing temperatures remain unknown.')
+        confirm = 'Confirm matching temperatures'
+        if ask(warning, ['Stop', confirm], 'Stop') != confirm:
+            raise ValueError(f'{role}: sensor temperature unavailable. Select matching temperature '
+                             'conditions in the desktop or provide explicit temperature_c in RAW sidecars.')
+        group = uuid4().hex
+        for item in pair:
+            item['overrides']['confirmed_dark_temperature_group'] = group
+        warning = f'User confirmed matching temperature conditions for {role} and {target}; some sensor temperatures are unavailable.'
+        print(f'WARNING: {warning}', flush=True)
+        warnings.append(warning)
+    return warnings
+
+
 def canon_recipe(folders, work, camera_family='Canon'):
     paths = {role: [p for p in discover(folder, work) if p.suffix.lower() in RAW_EXTENSIONS]
              for role, folder in folders.items() if folder}
@@ -112,13 +157,17 @@ def canon_recipe(folders, work, camera_family='Canon'):
         raise ValueError(f'{camera_family} camera identity, ISO, aperture and focal length are required; supply explicit metadata in a recipe')
     group = {key: reference_metadata[key] for key in group_keys}
     entries, calibration, disks, exposures = [], {}, [], []
-    for role, items in paths.items():
-        for path in items:
+    items = {role: [dict(path=str(path), overrides=dict(state='linear_cfa', role=role))
+                    for path in group_paths] for role, group_paths in paths.items()}
+    temperature_warnings = confirm_dark_temperatures(items, metadata_by_path)
+    for role, role_items in items.items():
+        for item in role_items:
+            path = Path(item['path'])
             metadata = metadata_by_path[path]
             keys = group_keys if role in ('light', 'flat') else ('sensor_id', 'iso')
             if any(metadata.get(key) != group[key] for key in keys):
                 raise ValueError(f'Incompatible {camera_family} {role} acquisition: {path}')
-            overrides = dict(state='linear_cfa', role=role)
+            overrides = item['overrides']
             if local_id:
                 overrides['sensor_id'] = local_id
             if role == 'light':
@@ -135,7 +184,6 @@ def canon_recipe(folders, work, camera_family='Canon'):
                 print(f'{camera_family} lunar mask fit: {path.name}, residual {residual:.3f}px', flush=True)
             elif role in ('dark', 'dark_flat'):
                 overrides['dark_contains_bias'] = True
-            item = dict(path=str(path), overrides=overrides)
             (entries if role == 'light' else calibration.setdefault(role, [])).append(item)
     # Keep the full output canvas; restrict only the registration auxiliary to corona.
     low = np.floor(np.min([[x-4*r, y-4*r] for x, y, r in disks], axis=0)).astype(int)
@@ -148,6 +196,8 @@ def canon_recipe(folders, work, camera_family='Canon'):
                         registration_roi_xywh=roi, canvas='union', rejection_policy='exclude'))
     if warning:
         recipe['camera_identity_warning'] = warning
+    if temperature_warnings:
+        recipe['dark_temperature_warnings'] = temperature_warnings
     return recipe
 
 
@@ -171,6 +221,11 @@ def prepare_canon(folders, work, output, camera_family='Canon', *, resume_from=N
         print('Reusing verified detector preparation for a new reference', flush=True)
     elif previous is not None and (previous/'recipe.json').is_file():
         recipe = json.loads((previous/'recipe.json').read_text())
+        if not (previous/'prepared/report.json').is_file() and not (previous/'prepared/preparation/report.json').is_file():
+            items = dict(recipe.get('calibration', {}), light=recipe.get('frames', []))
+            warnings = confirm_dark_temperatures(items)
+            if warnings:
+                recipe.setdefault('dark_temperature_warnings', []).extend(warnings)
     else:
         recipe = (canon_recipe(folders, work) if camera_family == 'Canon'
                   else canon_recipe(folders, work, camera_family))

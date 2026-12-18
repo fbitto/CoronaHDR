@@ -230,6 +230,8 @@ def run_folders(job_path):
     identity_warning = saved_report.get('recipe', {}).get('camera_identity_warning')
     if identity_warning:
         warn(identity_warning)
+    for message in saved_report.get('recipe', {}).get('dark_temperature_warnings', []):
+        warn(message)
     rejected = saved_report.get('rejected_frames', [])
     retryable = any(item.get('reason') != 'Reference-level radiometric disagreement' for item in rejected)
     if retryable and reused_registration and not job.get('ael_visual_review') and not job.get('_shared_geometry'):

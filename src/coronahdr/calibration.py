@@ -27,10 +27,23 @@ def compatible(target, source, dark=False):
                 raise ValueError(f'Flat optical configuration {key} mismatch')
     if dark:
         for key in ('exposure_s', 'temperature_c'):
-            if key not in target.metadata or key not in source.metadata or not np.isfinite(target.metadata[key]) or not np.isfinite(source.metadata[key]):
+            a, b = target.metadata.get(key), source.metadata.get(key)
+            if key == 'temperature_c' and (a is None or b is None):
+                group = target.metadata.get('confirmed_dark_temperature_group')
+                if (isinstance(group, str) and group and group == source.metadata.get('confirmed_dark_temperature_group')
+                        and all(value is None or (isinstance(value, (int, float)) and np.isfinite(value))
+                                for value in (a, b))):
+                    continue
+            if not all(isinstance(value, (int, float)) and np.isfinite(value) for value in (a, b)):
                 raise ValueError(f'Dark compatibility requires measured or explicitly declared {key}')
-            if not np.isclose(target.metadata[key], source.metadata[key], rtol=0, atol=1e-9):
+            if not np.isclose(a, b, rtol=0, atol=1e-9):
                 raise ValueError(f'Dark {key} mismatch; automatic scaling is disabled')
+
+
+def dark_group_key(frame):
+    m = frame.metadata
+    return (m['exposure_s'], m.get('confirmed_dark_temperature_group') or m.get('temperature_c'),
+            m.get('dark_contains_bias'))
 
 
 def sample_defective(frame):
@@ -50,6 +63,9 @@ def build_master(frames, role):
     if not frames:
         raise ValueError(f'No {role} calibration frames')
     first = frames[0]
+    # Compare every declared temperature even if the first frame has no reading.
+    if role in ('dark', 'dark_flat'):
+        first = next((frame for frame in frames if frame.metadata.get('temperature_c') is not None), first)
     for frame in frames:
         if frame.metadata['role'] != role:
             raise ValueError(f'Expected calibration role={role}')
@@ -80,6 +96,9 @@ def subtract_detector(frame, bias=None, dark=None):
         compatible(frame, dark, dark=True)
         if dark.metadata['role'] not in ('dark', 'dark_flat'):
             raise ValueError('Dark master role must be dark or dark_flat')
+    if dark is not None and (m.get('confirmed_dark_temperature_group') and
+                            m.get('confirmed_dark_temperature_group') == dark.metadata.get('confirmed_dark_temperature_group')):
+        steps.append('user confirmed matching dark temperature conditions; some sensor temperatures are unavailable')
     if dark is not None and dark.metadata['dark_contains_bias']:
         if m['black_subtracted']:
             raise ValueError('A full dark would subtract bias twice from already black-subtracted input')

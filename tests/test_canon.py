@@ -219,3 +219,51 @@ def test_resume_acquisition_dispatches_preparation_checkpoint(tmp_path, monkeypa
                     transformations=[dict(index=0, shift_dy_dx=[0., 0.])])
     monkeypatch.setattr('coronahdr.pipeline.run_manifest', run)
     module.prepare_canon({}, tmp_path, tmp_path/'continued', resume_from=tmp_path/'previous')
+
+
+def test_folder_dark_temperature_confirmation_precedes_decoding(tmp_path, monkeypatch):
+    import coronahdr.canon as module
+    light, dark = tmp_path/'lights', tmp_path/'darks'
+    light.mkdir(); dark.mkdir()
+    (light/'light.CR3').write_bytes(b'light')
+    (dark/'dark.CR3').write_bytes(b'dark')
+    metadata = dict(sensor_id='Canon fixture serial 1', iso=800, aperture=8,
+                    focal_length_mm=250, exposure_s=.1)
+    monkeypatch.setattr(module, 'camera_exif', lambda path: dict(metadata))
+    decoded = []
+    monkeypatch.setattr(module, 'decode_raw', lambda path: (decoded.append(path) or eclipse(), {}))
+    folders = {'light': light, 'dark': dark}
+    monkeypatch.setattr('coronahdr.decisions.ask', lambda *args: 'Stop')
+    with pytest.raises(ValueError, match='sensor temperature unavailable'):
+        canon_recipe(folders, tmp_path/'work')
+    assert not decoded
+    monkeypatch.setattr('coronahdr.decisions.ask', lambda *args: 'Confirm matching temperatures')
+    recipe = canon_recipe(folders, tmp_path/'work')
+    light_metadata = recipe['frames'][0]['overrides']
+    dark_metadata = recipe['calibration']['dark'][0]['overrides']
+    assert light_metadata['confirmed_dark_temperature_group'] == dark_metadata['confirmed_dark_temperature_group']
+    assert 'temperature_c' not in light_metadata and 'temperature_c' not in dark_metadata
+    assert recipe['dark_temperature_warnings']
+
+
+def test_failed_dark_preparation_can_resume_with_temperature_confirmation(tmp_path, monkeypatch):
+    import coronahdr.canon as module
+    previous = tmp_path/'failed'
+    previous.mkdir()
+    recipe = dict(frames=[dict(path=str(tmp_path/'light.CR3'), overrides={})],
+                  calibration={'dark': [dict(path=str(tmp_path/'dark.CR3'), overrides={})]},
+                  processing=dict(registration_roi_xywh=[0, 0, 512, 512]))
+    (previous/'recipe.json').write_text(json.dumps(recipe))
+    monkeypatch.setattr(module, 'camera_exif', lambda path: {})
+    monkeypatch.setattr('coronahdr.decisions.ask', lambda *args: 'Confirm matching temperatures')
+    def run(manifest, source, *, prepare_only):
+        saved = json.loads(manifest.read_text())
+        assert saved['dark_temperature_warnings']
+        light = saved['frames'][0]['overrides']
+        dark = saved['calibration']['dark'][0]['overrides']
+        assert light['confirmed_dark_temperature_group'] == dark['confirmed_dark_temperature_group']
+        return dict(reference=0, inputs=[dict(metadata=dict(source_sha256='original'))],
+                    transformations=[dict(index=0, shift_dy_dx=[0., 0.])])
+    monkeypatch.setattr('coronahdr.pipeline.run_manifest', run)
+    module.prepare_canon({}, tmp_path, tmp_path/'continued', resume_from=previous)
+    assert json.loads((previous/'recipe.json').read_text()) == recipe

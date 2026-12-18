@@ -8,7 +8,7 @@ from .io import read_frame, write_image
 from .registration import register, translate, valid_mask
 from .model import Frame
 from .sensor import SensorFrame
-from .calibration import build_master, normalize_flat, select_dark
+from .calibration import build_master, normalize_flat, select_dark, dark_group_key
 from .prepare import prepare_light
 
 
@@ -102,8 +102,7 @@ def prepare_recipe(recipe, base):
         if role in ('dark', 'dark_flat'):
             groups = {}
             for frame in inputs:
-                key = (frame.metadata['exposure_s'], frame.metadata.get('temperature_c'),
-                       frame.metadata.get('dark_contains_bias'))
+                key = dark_group_key(frame)
                 groups.setdefault(key, []).append(frame)
             masters[role] = [build_master(group, role) for group in groups.values()]
         else:

@@ -65,10 +65,15 @@ def test_sample_band_matches_shift_and_boolean_footprints():
     np.testing.assert_allclose(sample_band(mask, [.5, .5], 0, 79, 81), translate(mask, [.5, .5]))
 
 
-def test_tiled_calibration_and_demosaic_have_no_internal_seams(tmp_path):
+@pytest.mark.parametrize('confirmed_temperature', [False, True])
+def test_tiled_calibration_and_demosaic_have_no_internal_seams(tmp_path, confirmed_temperature):
     manifest = make_cfa_scene(tmp_path/'inputs')
     recipe = json.loads(manifest.read_text())
     base = manifest.parent
+    if confirmed_temperature:
+        for role in ('flat', 'dark_flat'):
+            for item in recipe['calibration'][role]:
+                item.setdefault('overrides', {}).update(temperature_c=None, confirmed_dark_temperature_group='test')
     cached = {}
     masters = {}
     for role in ('bias', 'flat', 'dark_flat'):
