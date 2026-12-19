@@ -254,6 +254,7 @@ def test_failed_dark_preparation_can_resume_with_temperature_confirmation(tmp_pa
                   calibration={'dark': [dict(path=str(tmp_path/'dark.CR3'), overrides={})]},
                   processing=dict(registration_roi_xywh=[0, 0, 512, 512]))
     (previous/'recipe.json').write_text(json.dumps(recipe))
+    (tmp_path/'dark.CR3').write_bytes(b'dark')
     monkeypatch.setattr(module, 'camera_exif', lambda path: dict(exposure_s=.1))
     monkeypatch.setattr('coronahdr.decisions.ask', lambda *args: 'Confirm matching temperatures')
     def run(manifest, source, *, prepare_only):
@@ -278,7 +279,7 @@ def test_shared_dark_folder_suggests_closest_exposures_once(tmp_path, monkeypatc
         folder.mkdir()
         for index, exposure in enumerate(exposures[role]):
             path = folder/f'{index}.CR3'
-            path.write_bytes(b'fixture')
+            path.write_bytes(f'{role}-{index}'.encode())
             metadata[path] = dict(sensor_id='Canon fixture serial 1', iso=100, aperture=8,
                                   focal_length_mm=250, exposure_s=exposure)
     monkeypatch.setattr(module, 'camera_exif', lambda path: metadata[path])
@@ -302,3 +303,21 @@ def test_shared_dark_folder_suggests_closest_exposures_once(tmp_path, monkeypatc
     assert len(recipe['dark_exposure_warnings']) == 2
     with pytest.raises(ValueError, match='Flat frames must be separate'):
         canon_recipe(dict(folders, dark_flat=folders['flat']), tmp_path/'work')
+
+
+def test_fresh_folder_recipe_excludes_duplicate_bias_before_decoding(tmp_path, monkeypatch):
+    import coronahdr.canon as module
+    light, bias = tmp_path/'light', tmp_path/'bias'
+    light.mkdir(); bias.mkdir()
+    (light/'light.CR3').write_bytes(b'light')
+    (bias/'bias.CR3').write_bytes(b'bias')
+    (bias/'copy.CR3').write_bytes(b'bias')
+    metadata = dict(sensor_id='Canon fixture serial 1', iso=100, aperture=8,
+                    focal_length_mm=250, exposure_s=.1)
+    monkeypatch.setattr(module, 'camera_exif', lambda path: dict(metadata))
+    monkeypatch.setattr(module, 'decode_raw', lambda path: (eclipse(), {}))
+    recipe = canon_recipe({'light': light, 'bias': bias}, tmp_path/'work')
+    assert len(recipe['calibration']['bias']) == 1
+    assert recipe['duplicate_calibration_inputs'][0]['path'] == str(bias/'copy.CR3')
+    assert recipe['duplicate_calibration_inputs'][0]['duplicate_of'] == str(bias/'bias.CR3')
+    assert (bias/'copy.CR3').read_bytes() == b'bias'

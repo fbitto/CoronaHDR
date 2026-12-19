@@ -448,3 +448,20 @@ def test_shared_dark_folder_disk_and_memory_match(tmp_path):
     for masters in (memory_masters, disk_masters):
         assert any('approximate dark correction' in step for step in masters['flat'][0].metadata['flat_corrections'])
     assert any('approximate dark correction' in step for step in actual[1].metadata['calibration_steps'])
+
+
+def test_tiled_master_records_black_level_variation_once(tmp_path, capsys):
+    manifest = make_cfa_scene(tmp_path/'inputs')
+    recipe = json.loads(manifest.read_text())
+    frames = [load_item(item, manifest.parent) for item in recipe['calibration']['dark'][:2]]
+    levels = list(frames[1].metadata['black_level'])
+    levels[2] += 1.
+    frames[1].metadata['black_level'] = levels
+    expected = build_master(frames, 'dark')
+    capsys.readouterr()
+    cached = [cache_input(frame, tmp_path/f'input_{i}') for i, frame in enumerate(frames)]
+    actual = tiled_master(cached, 'dark', tmp_path, 35)
+    np.testing.assert_array_equal(actual.data, expected.data)
+    assert actual.metadata['master_black_level_variation'] == expected.metadata['master_black_level_variation']
+    assert actual.metadata['black_level'] == expected.metadata['black_level']
+    assert capsys.readouterr().out.count('Accepted dark master black-level variation') == 1

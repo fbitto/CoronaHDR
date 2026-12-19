@@ -7,7 +7,7 @@ from scipy.ndimage import binary_closing, binary_fill_holes, gaussian_filter, la
 from scipy.optimize import least_squares
 
 from .aesthetic_pipeline import mean4
-from .folder_import import discover
+from .folder_import import discover, deduplicate_calibration_items
 from .raw import FOLDER_RAW_EXTENSIONS, RAW_EXTENSIONS, camera_exif, decode_raw, remember_light, reuse_lights
 
 
@@ -214,6 +214,10 @@ def canon_recipe(folders, work, camera_family='Canon'):
     for role, items in paths.items():
         if not items:
             raise ValueError(f'No {camera_family} RAW files in selected {role} folder')
+    items = {role: [dict(path=str(path), overrides=dict(state='linear_cfa', role=role))
+                    for path in group_paths] for role, group_paths in paths.items()}
+    duplicate_inputs = deduplicate_calibration_items(items)
+    paths = {role: [Path(item['path']) for item in entries] for role, entries in items.items()}
     metadata_by_path = {}
     for role, role_paths in paths.items():
         activity = f'Inspecting {role.replace("_", "-")} metadata'
@@ -231,8 +235,6 @@ def canon_recipe(folders, work, camera_family='Canon'):
         raise ValueError(f'{camera_family} camera identity, ISO, aperture and focal length are required; supply explicit metadata in a recipe')
     group = {key: reference_metadata[key] for key in group_keys}
     entries, calibration, disks, exposures = [], {}, [], []
-    items = {role: [dict(path=str(path), overrides=dict(state='linear_cfa', role=role))
-                    for path in group_paths] for role, group_paths in paths.items()}
     temperature_warnings = confirm_dark_temperatures(items, metadata_by_path)
     exposure_warnings = confirm_dark_exposures(items, metadata_by_path)
     for role, role_items in items.items():
@@ -274,6 +276,8 @@ def canon_recipe(folders, work, camera_family='Canon'):
                         registration_roi_xywh=roi, canvas='union', rejection_policy='exclude'))
     if warning:
         recipe['camera_identity_warning'] = warning
+    if duplicate_inputs:
+        recipe['duplicate_calibration_inputs'] = duplicate_inputs
     if temperature_warnings:
         recipe['dark_temperature_warnings'] = temperature_warnings
     if exposure_warnings:
@@ -305,6 +309,10 @@ def prepare_canon(folders, work, output, camera_family='Canon', *, resume_from=N
         recipe = json.loads((previous/'recipe.json').read_text())
         if not (previous/'prepared/report.json').is_file() and not (previous/'prepared/preparation/report.json').is_file():
             items = dict(recipe.get('calibration', {}), light=recipe.get('frames', []))
+            duplicates = deduplicate_calibration_items(items)
+            if duplicates:
+                recipe.setdefault('duplicate_calibration_inputs', []).extend(duplicates)
+                recipe['calibration'] = {role: entries for role, entries in items.items() if role != 'light'}
             warnings = confirm_dark_temperatures(items)
             if warnings:
                 recipe.setdefault('dark_temperature_warnings', []).extend(warnings)

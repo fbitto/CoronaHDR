@@ -457,3 +457,45 @@ def test_progress_stage_is_only_emitted_for_interactive_jobs(monkeypatch, capsys
     monkeypatch.setenv('CORONAHDR_INTERACTIVE', '1')
     progress_stage('aesthetic')
     assert capsys.readouterr().out == 'CORONAHDR_STAGE aesthetic\n'
+
+
+def test_calibration_duplicate_copies_are_deduplicated_and_audited(case, capsys):
+    from coronahdr.folder_import import deduplicate_calibration_items
+    folders, source, work = case
+    original = Path(folders['bias'])/'bias.NEF'
+    copy = original.with_name('copy.NEF')
+    copy.write_bytes(original.read_bytes())
+    items = {'bias': [dict(path=str(path), overrides={}) for path in (original, copy)]}
+    duplicates = deduplicate_calibration_items(items)
+    assert items['bias'] == [dict(path=str(original), overrides={})]
+    assert duplicates == [dict(role='bias', path=str(copy), duplicate_of=str(original), source_sha256=digest(original))]
+    selected, audit = match_profile(folders, source, work)
+    assert selected == [0]
+    assert audit['bias'][1]['duplicate_of'] == str(original)
+    assert original.exists() and copy.exists()
+    copy.with_suffix('.NEF.json').write_text('{"temperature_c": 10}')
+    items = {'bias': [dict(path=str(path), overrides={}) for path in (original, copy)]}
+    with pytest.raises(ValueError, match='conflicting metadata'):
+        deduplicate_calibration_items(items)
+
+
+def test_reuse_uniform_duplicate_master_but_reject_uneven_weighting(case, capsys):
+    folders, source, work = case
+    original = Path(folders['bias'])/'bias.NEF'
+    second = original.with_name('second.NEF')
+    second.write_bytes(b'other bias')
+    for path in (original, second):
+        path.with_name('copy_'+path.name).write_bytes(path.read_bytes())
+    report_path = source/'report.json'
+    report = json.loads(report_path.read_text())
+    sources = report['calibration']['bias'][0]['sources']
+    sources[:] = [dict(metadata=dict(source_sha256=digest(path))) for path in (original, original, second, second)]
+    report_path.write_text(json.dumps(report))
+    selected, audit = match_profile(folders, source, work)
+    assert selected == [0]
+    assert 'median is unchanged' in capsys.readouterr().out
+    assert sum('duplicate_of' in item for item in audit['bias']) == 2
+    sources.pop()
+    report_path.write_text(json.dumps(report))
+    with pytest.raises(ValueError, match='uneven duplicate weighting'):
+        match_profile(folders, source, work)

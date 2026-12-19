@@ -69,7 +69,7 @@ def sample_valid(frame):
     return ~sample_defective(frame) & (frame.data < level_map(frame, 'white_level'))
 
 
-def build_master(frames, role):
+def build_master(frames, role, *, log_black_level_variation=True):
     if not frames:
         raise ValueError(f'No {role} calibration frames')
     first = frames[0]
@@ -80,16 +80,43 @@ def build_master(frames, role):
         if frame.metadata['role'] != role:
             raise ValueError(f'Expected calibration role={role}')
         compatible(first, frame, dark=role in ('dark', 'dark_flat'))
-        for key in ('exposure_s', 'black_subtracted', 'dark_contains_bias', 'black_level'):
+        for key in ('exposure_s', 'black_subtracted', 'dark_contains_bias'):
             if first.metadata.get(key) != frame.metadata.get(key):
                 raise ValueError(f'Calibration stack {key} mismatch; do not mix pedestal conventions or exposures')
+    black_level_metadata = {}
+    if first.metadata['black_subtracted']:
+        if any(first.metadata['black_level'] != frame.metadata['black_level'] for frame in frames):
+            raise ValueError('Calibration stack black_level mismatch on pedestal-subtracted inputs')
+    else:
+        channels = {'linear_cfa': 4, 'linear_rgb': 3, 'linear_mono': 1}[first.metadata['state']]
+        levels = np.stack([np.broadcast_to(np.asarray(frame.metadata['black_level'], dtype=float), (channels,))
+                           for frame in frames])
+        low, high = levels.min(axis=0), levels.max(axis=0)
+        span = high - low
+        if np.any(span > 1.):
+            raise ValueError(f'Calibration stack black_level mismatch: per-channel range {span.tolist()} ADU '
+                             'exceeds the 1 ADU tolerance; review the calibration frames')
+        if np.any(span > 0.):
+            representative = np.median(levels, axis=0)
+            if all(np.isscalar(frame.metadata['black_level']) for frame in frames):
+                representative = float(representative[0])
+            else:
+                representative = representative.tolist()
+            black_level_metadata = dict(black_level=representative,
+                master_black_level_variation=dict(minimum_adu=low.tolist(), maximum_adu=high.tolist(),
+                    span_adu=span.tolist(), tolerance_adu=1.,
+                    policy='median master of unchanged native samples; black_level is median of source declarations'))
+            if log_black_level_variation:
+                print(f'Accepted {role} master black-level variation: min {low.tolist()}, max {high.tolist()}, '
+                      f'span {span.tolist()} ADU; native samples preserved', flush=True)
     samples = np.stack([np.where(sample_valid(f), f.data, np.nan) for f in frames])
     with warnings.catch_warnings():
         warnings.simplefilter('ignore', RuntimeWarning)
         master = np.nanmedian(samples, axis=0)
     provenance = [dict(path=str(f.path), metadata=f.metadata) for f in frames]
     metadata = dict(first.metadata, master_integration='per-sample median of finite unsaturated samples',
-                    master_frames=len(frames), master_missing_samples=int((~np.isfinite(master)).sum()))
+                    master_frames=len(frames), master_missing_samples=int((~np.isfinite(master)).sum()),
+                    **black_level_metadata)
     return Master(master, metadata, provenance)
 
 

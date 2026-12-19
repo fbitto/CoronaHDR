@@ -1,5 +1,6 @@
 """Folder processing with fresh preparation or an explicit legacy acquisition profile."""
 import hashlib
+from collections import Counter
 import json
 import os
 from pathlib import Path
@@ -55,9 +56,57 @@ def discover(folder, work):
     return files
 
 
+def deduplicate_calibration_items(items):
+    """Keep one copy of each identical RAW and matching sidecar per calibration role."""
+    duplicates = []
+    for role in ROLES[1:]:
+        entries = items.get(role, [])
+        sizes = Counter(Path(item['path']).stat().st_size for item in entries)
+        seen, unique = {}, []
+        for item in entries:
+            path = Path(item['path'])
+            if sizes[path.stat().st_size] == 1:
+                unique.append(item)
+                continue
+            with path.open('rb') as stream:
+                digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+            if digest not in seen:
+                seen[digest] = item
+                unique.append(item)
+                continue
+            original = seen[digest]
+            original_path = Path(original['path'])
+            sidecars = [p.with_suffix(p.suffix + '.json') for p in (original_path, path)]
+            declarations = [json.loads(p.read_text()) if p.is_file() else {} for p in sidecars]
+            if original.get('overrides') != item.get('overrides') or declarations[0] != declarations[1]:
+                raise ValueError(f'Duplicate {role} RAWs have conflicting metadata: {original_path}, {path}')
+            duplicates.append(dict(role=role, path=str(path), duplicate_of=str(original_path), source_sha256=digest))
+        if entries:
+            items[role] = unique
+    if duplicates:
+        print(f'WARNING: Excluded {len(duplicates)} duplicate calibration copies from master construction; originals retained.', flush=True)
+    return duplicates
+
+
+def verify_duplicate_master_sources(report):
+    """Uniform repetitions in a median stack are equivalent to unique inputs."""
+    for role, masters in report.get('calibration', {}).items():
+        for master in masters:
+            groups = {}
+            for item in master['sources']:
+                groups.setdefault(item['metadata']['source_sha256'], []).append(item['metadata'])
+            counts = {len(metadata) for metadata in groups.values()}
+            if not counts or max(counts) == 1:
+                continue
+            if len(counts) != 1 or any(any(value != group[0] for value in group[1:]) for group in groups.values()):
+                raise ValueError(f'Saved {role} master has uneven duplicate weighting or conflicting metadata; rebuild a fresh preparation.')
+            print(f'WARNING: Reusing {role} master with {max(counts)} identical copies of every unique exposure; median is unchanged.', flush=True)
+
+
 def match_profile(folders, source, work):
     source = Path(source)
     report = json.loads((source/'report.json').read_text())
+    verify_duplicate_master_sources(report)
     known = {'light': [item['metadata']['source_sha256'] for item in report['inputs']]}
     for role in ROLES[1:]:
         known[role] = [item['metadata']['source_sha256']
@@ -80,14 +129,22 @@ def match_profile(folders, source, work):
                 raise ValueError(f'No validated automatic profile for {role} file: {path}. '
                                  'Prepare and validate this acquisition before reusing its profile.')
             hashes.append(digest)
-        if len(hashes) != len(set(hashes)):
+        if role == 'light' and len(hashes) != len(set(hashes)):
             raise ValueError(f'Duplicate image content in {role} folder')
         if role == 'light':
             selected = sorted(known[role].index(digest) for digest in hashes)
         role_hashes[role] = set(hashes)
-        audit[role] = [dict(path=str(path), source_sha256=digest, **(
-            dict(effective_role='bias', selected_role=role) if role in ('dark', 'dark_flat') and digest in known['bias'] and not known[role] else {}))
-            for path, digest in zip(paths, hashes)]
+        audit[role] = []
+        seen = {}
+        for path, digest in zip(paths, hashes):
+            entry = dict(path=str(path), source_sha256=digest)
+            if role in ('dark', 'dark_flat') and digest in known['bias'] and not known[role]:
+                entry.update(effective_role='bias', selected_role=role)
+            if digest in seen:
+                entry['duplicate_of'] = seen[digest]
+            else:
+                seen[digest] = str(path)
+            audit[role].append(entry)
     aliases = {role for role in ('dark', 'dark_flat') if audit[role] and all(item.get('effective_role') == 'bias' for item in audit[role])}
     for role in ROLES[1:]:
         expected = set(known['bias'] if role in aliases else known[role])
@@ -226,6 +283,9 @@ def run_folders(job_path):
         job.update(profile_source=str(source.resolve()), profile_review=str(review.resolve()))
         job_path.write_text(json.dumps(job, indent=2)+'\n')
     indices, audit = match_profile(job['folders'], job['profile_source'], job['work'])
+    duplicate_count = sum('duplicate_of' in item for role in ROLES[1:] for item in audit.get(role, []))
+    if duplicate_count:
+        warn(f'{duplicate_count} duplicate calibration file copies represent the same original exposures; no independent calibration samples are added.')
     saved_report = json.loads((Path(job['profile_source'])/'report.json').read_text())
     identity_warning = saved_report.get('recipe', {}).get('camera_identity_warning')
     if identity_warning:

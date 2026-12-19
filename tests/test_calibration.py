@@ -168,3 +168,35 @@ def test_explicit_approximate_dark_exposure_preserves_other_checks():
         calibrate(light, dark=master(data, 'dark', exposure_s=1.5, temperature_c=13.))
     with pytest.raises(ValueError, match='exposure'):
         calibrate(light, dark=master(data, 'dark', exposure_s=1.6))
+
+
+@pytest.mark.parametrize('role', ['bias', 'dark', 'dark_flat', 'flat'])
+def test_small_native_black_level_variation_preserves_samples(role, capsys):
+    first = sensor(np.full((64, 64), 512.), role, black_level=[512., 512., 511., 511.])
+    second = sensor(np.full((64, 64), 514.), role, black_level=[512., 512., 512., 511.])
+    result = build_master([first, second], role)
+    np.testing.assert_array_equal(result.data, 513.)
+    assert result.metadata['black_level'] == [512., 512., 511.5, 511.]
+    variation = result.metadata['master_black_level_variation']
+    assert variation['span_adu'] == [0., 0., 1., 0.]
+    assert variation['tolerance_adu'] == 1.
+    assert result.provenance[0]['metadata']['black_level'] == [512., 512., 511., 511.]
+    assert result.provenance[1]['metadata']['black_level'] == [512., 512., 512., 511.]
+    assert f'Accepted {role} master black-level variation' in capsys.readouterr().out
+    if role == 'dark':
+        corrected, _ = calibrate(sensor(np.full((64, 64), 713.)), dark=result)
+        np.testing.assert_array_equal(corrected, 200.)
+
+
+def test_black_level_tolerance_checks_whole_range_and_pedestal_convention():
+    data = np.full((64, 64), 512.)
+    # Each extreme is close to the first, but the stack spans two ADU.
+    darks = [sensor(data, 'dark', black_level=level) for level in (511., 510., 512.)]
+    with pytest.raises(ValueError, match='exceeds the 1 ADU tolerance'):
+        build_master(darks, 'dark')
+    corrected = [sensor(data, 'dark', black_level=level, black_subtracted=True,
+                        dark_contains_bias=False) for level in (0., 1.)]
+    with pytest.raises(ValueError, match='black_level mismatch on pedestal-subtracted'):
+        build_master(corrected, 'dark')
+    with pytest.raises(ValueError, match='black_subtracted mismatch'):
+        build_master([darks[0], corrected[0]], 'dark')

@@ -93,7 +93,8 @@ def tiled_master(inputs, role, directory, rows, *, group_index=1, group_count=1)
     first = None
     missing = 0
     for start, end in bands(data.shape[0], rows):
-        tile = build_master([slice_input(frame, start, end) for frame in inputs], role)
+        tile = build_master([slice_input(frame, start, end) for frame in inputs], role,
+                            log_black_level_variation=first is None)
         if first is None:
             first = tile
         data[start:end] = tile.data
