@@ -6,7 +6,7 @@ CoronaHDR is a desktop application for creating linear HDR masters from brackete
 
 **Start here** · [Desktop tutorial](#desktop-tutorial) · [Which frames should I include?](#review-frame-alignment) · [What does this warning mean?](#warnings-and-decisions) · [If processing stops](#if-processing-stops)
 
-> This README follows `main`. The [Performance menu and live readings](#measuring-speed-and-memory) are available from source and are absent from the v0.3.0 downloads.
+> This README follows `main`. The latest [FFT alignment diagnostics](#reading-the-fft-peak-and-replay), [manual frame selection](#review-frame-alignment) and [performance and storage improvements](#measuring-speed-and-memory) are available from source. The v0.3.0 downloads and illustrated guide predate these updates.
 
 **Author:** Francisco Bitto
 
@@ -18,6 +18,13 @@ CoronaHDR was developed using [Agentic Eclipse Library (AEL)](https://github.com
 
 ![CoronaHDR workspace showing an eclipse image, preview adjustments and crop controls](docs/images/main-workspace.png)
 
+## Recent source improvements
+
+- Colour FFT spectra, cross-spectrum phase and a correlation heatmap explain the measured X and Y displacement during alignment. The diagnostics are also available in saved HTML replays.
+- Rejected frames with measured geometry can be selected after a quality warning. Manual choices appear in the alignment reports.
+- Performance reports record by default. Adaptive worker budgets, cached registration and matching views, and sparse defect corrections reduce unnecessary processing and disk traffic.
+- Preview rendering progress appears in the bottom status bar. Tooltips explain controls and frame-review measurements.
+
 ## Desktop downloads
 
 Download the Windows x64 ZIP or portable EXE, or the Apple Silicon DMG, from [GitHub Releases](https://github.com/fbitto/CoronaHDR/releases). All include Python and the application dependencies. Compare the download with SHA256SUMS.txt before use. The Windows launcher is unsigned. The macOS app has an ad hoc signature and has not been notarized by Apple. Your operating system may block it.
@@ -28,9 +35,9 @@ On macOS 14 or newer, open the disk image and drag CoronaHDR to Applications. Us
 
 - Target platforms are Windows x64 and macOS 14 or newer on Apple Silicon. Intel Macs and Linux are outside the target matrix.
 - For source installations, use Python **3.14.8** and [uv](https://docs.astral.sh/uv/getting-started/installation/). Temporary processing can require tens or hundreds of GB; an external drive is recommended.
-- Automatic folder processing supports one Canon CR2/CR3, Nikon NEF/NRW or Sony ARW acquisition. A file extension alone does not guarantee successful calibration or alignment.
+- Automatic folder processing supports CR2, CR3, NEF, NRW and ARW files from one acquisition. A file extension alone does not guarantee successful calibration or alignment.
 - Processing will not start if a lights or calibration folder contains subfolders, links or other files. Place the original RAW images directly in each input folder. Finder’s `.DS_Store` is ignored.
-- Use one camera body per acquisition. **Canon, Nikon and Sony** files can all lack a readable body serial. If every serial is missing, CoronaHDR requires matching make and model metadata, assigns an unverified ID unique to that acquisition and records a warning. This ID cannot distinguish two bodies of the same model. The usual exposure and calibration checks still apply.
+- Use one camera body per acquisition. If every body serial is unavailable, CoronaHDR checks the remaining camera identification metadata, assigns an unverified acquisition ID and records a warning. This ID cannot establish that the files came from the same physical body. The usual exposure and calibration checks still apply.
 
 For a source installation, clone the repository and open a terminal in its folder. Run the following commands.
 
@@ -54,19 +61,19 @@ If you do not already have Python 3.14.8, follow the [uv Python installation ins
 
 ## Real-world testing
 
-These results come from one **aesthetic HDR** run per camera. Each recovered frame passed additional alignment checks and is included in the integrated total.
+These results come from three **aesthetic HDR** runs. Each recovered frame passed additional alignment checks and is included in the integrated total.
 
 | Tested RAW sequence | Integrated | Recovered |
 |---|---:|---:|
-| Nikon NEF | 26/26 | 7 |
-| Canon CR3 | 63/63 | 32 |
-| Sony ARW | 9/9 | 0 |
+| 26-frame NEF sequence | 26/26 | 7 |
+| 63-frame CR3 sequence | 63/63 | 32 |
+| 9-frame ARW sequence | 9/9 | 0 |
 
-The Sony run shows why a rotation fallback can still produce a usable frame. Four frames kept their original translations on the first pass. The stack pass accepted rotation for one of those four. The other three kept their translations, and all nine frames contributed to the master. Check fine coronal detail for smearing in [Review frame alignment](#review-frame-alignment).
+The nine-frame run shows why a rotation fallback can still produce a usable frame. Four frames kept their original translations on the first pass. The stack pass accepted rotation for one of those four. The other three kept their translations, and all nine frames contributed to the master. Check fine coronal detail for smearing in [Review frame alignment](#review-frame-alignment).
 
-The importer also supports Canon CR2 and Nikon NRW. These runs cover only the three sequences listed above. Results can vary with camera model, framing and exposure overlap.
+The importer also supports CR2 and NRW. These runs cover only the three sequences listed above. Results can vary with acquisition conditions, framing and exposure overlap.
 
-**Planning disk space.** The nine-frame Sony job used about 16 GB of temporary storage before cleanup. For the 63-frame Canon job, the app estimated 76.38 GiB for defect-handled preparation alone. Allow extra space for integration, exports and any jobs you keep for reuse. See [Resume and cleanup](#resume-and-cleanup).
+**Planning disk space.** The nine-frame job used about 16 GB of temporary storage before cleanup. The 63-frame run before the latest sparse-preparation improvements peaked at approximately 186 GiB of temporary job data, including an estimated 76.38 GiB for defect-handled preparation. The newer format shares the original prepared images and stores small pixel corrections. The measured storage savings are described in [performance benchmarks](#performance-benchmarks). Allow extra space for integration, exports and any jobs you keep for reuse. See [Resume and cleanup](#resume-and-cleanup).
 
 ## Desktop tutorial
 
@@ -126,7 +133,7 @@ Dark matching uses measured or explicitly declared temperature. If the RAW metad
 | **Conservative** | Align by shifts only. Selecting Scientific switches to this automatically. Returning to Aesthetic or Both restores your visual choices. |
 | **AEL-style visual** | Desktop default. Refine conservative shifts with verified rotation for aesthetic output. It does not correct lens distortion or independently validate the full alignment graph. Select Aesthetic or Both. With Both, scientific alignment remains conservative. |
 | **Prominence highlight recovery** | Enabled by default for new aesthetic stacks. Writes a separate visual estimate, change mask and source CSV if small red-clipped seams are detected. The normal preview and original master stay unchanged. |
-| **Detect persistent hot pixels** | Enabled by default. Look for isolated outliers recurring at fixed sensor coordinates. Confirmation needs at least three detections, 60% recurrence within an exposure group and at least 8 pixels of measured scene motion. Scientific excludes confirmed samples. Aesthetic can interpolate eligible ones. This can require another preparation cache. A single frame at each shutter speed cannot establish recurrence. |
+| **Detect persistent hot pixels** | Enabled by default. Look for isolated outliers recurring at fixed sensor coordinates. Confirmation needs at least three detections, 60% recurrence within an exposure group and at least 8 pixels of measured scene motion. Scientific excludes confirmed samples. Aesthetic can interpolate eligible ones. The app can reuse unaffected prepared pixels and masks and store only the corrections. A single frame at each shutter speed cannot establish recurrence. |
 | **Aesthetic** | Match exposure and background empirically, then blend with smooth transitions. Useful for visual processing. Matching can change broad brightness gradients and color. |
 | **Scientific** | Use standard weighted integration with strict relative brightness checks. Incompatible frames can be rejected after selection. Values represent relative camera response. Absolute calibration and a measured noise model are outside this mode. |
 | **Both** | Prepare once, then build scientific and aesthetic masters separately, in that order. Each can have its own frame selection. Allow extra time and storage. The final preview and lunar overlay show the aesthetic result. |
@@ -147,7 +154,7 @@ Image quality combines noise-adjusted detail (30%), usable corona (25%), exposur
 
 Scores compare frames within this acquisition. The highest score cannot guarantee the most integrations or the sharpest final stack. **Resume** keeps your chosen reference. To try another, start a new stack with the same input and temporary folders, enable the picker and use a new output name. The app can reuse verified detector preparation while recalculating alignment, selection and cropping.
 
-For example, in the Nikon test, frame 24 ranked highest on image quality alone. It qualified 24 of 26 frames and lost the 1/2000 s bracket. Automatic frame 4 integrated all 26. Start with **Auto** and compare the included exposures before choosing an alternative master.
+For example, in the 26-frame test, frame 24 ranked highest on image quality alone. It qualified 24 of 26 frames and lost the 1/2000 s bracket. Automatic frame 4 integrated all 26. Start with **Auto** and compare the included exposures before choosing an alternative master.
 
 ### Watch coronal alignment
 
@@ -155,37 +162,37 @@ Follow the highlighted step above the preview. Counts change as the app checks e
 
 #### Reading the FFT peak and replay
 
-In this 26-frame example, frame **18** moves into place against frame **1**, which is already aligned to reference **4**. Watch the orange and cyan edges converge as the slider moves from left to right. The white dot stays fixed because the plot describes the measured match. Dragging the plot changes only your viewpoint.
+During fresh conservative registration the main image viewport shows each solved pair. Drag the **FFT peak** sideways to rotate it. Height shows masked correlation around the best grid shift. The orange moving frame slides over the cyan parent. Similar brightness appears gray. The replay animates the measured translation, while the FFT computes the shift scores together. Separate log stretches and masks can leave colour differences even with good alignment.
+
+![CoronaHDR alignment viewer with FFT surface, two colour FFT spectra, wrapped cross-spectrum phase, correlation lag map and the orange and cyan eclipse overlay](docs/images/alignment-fft-spectra.png)
+
+*Recorded alignment pair 19 → 12 in the current desktop viewer. The correlation peak is 0.99783.*
+
+The middle panels explain how the coarse displacement is measured.
+
+| Panel | How to read it |
+|---|---|
+| **Moving / Parent spectrum** | Centred FFT magnitude heatmaps with one shared logarithmic colour scale. Bright areas represent strong spatial-frequency content. Similar spectral structure helps explain the available matching signal. |
+| **Cross-spectrum phase** | Wrapped phase difference from −π to +π in consecutive central frequency bins. A translation produces a phase ramp. The coloured bands illustrate that ramp. |
+| **Masked correlation · lag** | Measured correlation versus possible translations. The marker at (0, 0) shows zero displacement. The arrow points to the best grid shift. Registration uses this measured masked correlation. |
+
+In the screenshot, the peak lies at **(+35, +196) bins**. Each bin represents four native pixels, giving ΔX = 35 × 4 = **+140 px** and ΔY = 196 × 4 = **+784 px**. The subpixel refinement and the combined path to the reference produce the following readouts.
+
+| Replay readout | X (px) | Y (px) |
+|---|---:|---:|
+| FFT | +140.00 | +784.00 |
+| Refined | +141.23 | +784.40 |
+| Total | +53.76 | +46.53 |
+
+The total includes the measured path 19 → 12 → 5 → 2 → 8 → 1 → 24. Positive X goes right and positive Y goes down. The replay shows shift registration before the separate rotation solver.
+
+An earlier replay illustrates the overlay before and after the shift. Frame 18 moves into place against frame 1. Watch the orange and cyan edges converge as the slider moves from left to right. The white dot stays fixed because the plot describes the measured match.
 
 | Before applying the shift | After applying the refined shift |
 |---|---|
 | ![FFT surface and separated orange and cyan eclipse images](docs/images/alignment-0.png) | ![Same FFT peak with the two eclipse images aligned](docs/images/alignment-50.png) |
 
-This horizontal slice through the recorded FFT surface samples every fourth grid point. A higher score means a closer match. The peak at **+60 px** gives the initial horizontal shift for this pair.
-
-```mermaid
-xychart-beta
-    title "Frame 18 to frame 1 at Y = +672 px"
-    x-axis "Horizontal shift (native px)" [-68, -52, -36, -20, -4, 12, 28, 44, 60, 76, 92, 108, 124, 140, 156, 172, 188]
-    y-axis "Correlation" 0.3 --> 1
-    line [0.347, 0.402, 0.467, 0.543, 0.631, 0.731, 0.838, 0.935, 0.987, 0.958, 0.879, 0.757, 0.639, 0.537, 0.452, 0.380, 0.321]
-```
-
-| Replay readout | X (px) | Y (px) | Meaning |
-|---|---:|---:|---|
-| FFT | +60.00 | +672.00 | Best sample on a 4 px grid |
-| Refined | +64.75 | +674.53 | Finer shift from frame 18 to frame 1 |
-| Total | +89.93 | +688.99 | Combined shift along 18 → 1 → 4 |
-
-The replay shows **shift registration before rotation**. Its FFT peak of 0.98741 describes the pair. The rotation solver below uses a different comparison against the reference.
-
-The screenshots are included in `docs/images`. To compare your own frames, choose a pair in the replay. The recorded shifts and peak scores will depend on your sequence.
-
-During fresh conservative registration the main image viewport shows each solved pair. Drag the **FFT peak** sideways to rotate it. Height shows masked correlation around the best grid shift. The orange moving frame slides over the cyan parent. Similar brightness appears gray. The replay animates the measured translation, while the FFT computes the shift scores together. Separate log stretches and masks can leave colour differences even with good alignment.
-
-Use **Pause** or drag the slider to inspect a shift. Select an earlier pair to stop following incoming matches, then enable **Follow latest** to resume. **Refined** gives the pair shift in native X, Y pixels, positive right and down. **Total** includes the other frames on the path to the reference. These matches precede final frame selection and radiometric checks.
-
-The middle panels show the two centered FFT magnitude heatmaps using one logarithmic scale, the cross-spectrum phase in consecutive central frequency bins, and the measured masked correlation map. The arrow from zero lag to the peak gives the coarse displacement: FFT grid coordinates multiplied by the bin size give native ΔX and ΔY. The phase panel is diagnostic; registration uses the measured masked correlation. Older replay records retain the original two-panel view.
+Use **Pause** or drag the slider to inspect a shift. Select an earlier pair to stop following incoming matches, then enable **Follow latest** to resume. Older replay records retain the original two-panel view. These matches precede final frame selection and radiometric checks.
 
 The HDR replaces the replay in the same viewport when ready. **Show alignment replay** returns to the pairs. To replay a retained job later, choose **More → Replay saved frame alignment…** and select its `alignment` directory beside `job.json`. These small diagnostics are kept in temporary storage. Reusing saved geometry or running the separate AEL rotation solver does not generate a new conservative FFT replay.
 
@@ -193,7 +200,7 @@ The HDR replaces the replay in the same viewport when ready. **Show alignment re
 
 The desktop writes two files beside the master. Both survive temporary job cleanup. For **Both**, choose the master in the HTML page or filter the CSV by `mode`.
 
-- **`Eclipse_alignment.html`** opens in a browser without a server or internet connection. Drag the FFT surface, scroll to zoom, then play or scrub the orange and cyan overlay. Select a chart point or table row to inspect the measured shift, rotation passes, fallback reason and final matrix. An older job without stored FFT measurements can still provide a frame table.
+- **`Eclipse_alignment.html`** opens in a browser without a server or internet connection. Drag the FFT surface, scroll to zoom, examine the colour magnitude and phase diagnostics when available, then play or scrub the orange and cyan overlay. Select a chart point or table row to inspect the measured shift, rotation passes, fallback reason and final matrix. An older job without stored FFT measurements can still provide a frame table.
 - **`Eclipse_alignment.csv`** contains one row per input per mode, including exclusions and rejections. Import it as UTF-8. Frame indices start at zero. Blank measurements are unavailable. A translation fallback has a measured shift and zero applied rotation.
 
 **Reading the numbers.** The FFT compares a pair. Initial X and Y include the entire path to the reference. Final `x_px` and `y_px` measure the displacement of the original image center in native pixels before cropping. Positive X goes right, positive Y goes down and positive `angle_deg` turns clockwise. The final `matrix_yx` maps source coordinates in [y, x, 1] order to the reference. The applied pass reflects any later rollback for limb coverage. Raw verification diagnostics retain their solver conventions.
@@ -210,8 +217,9 @@ The status bar names the current step. If it says **Waiting for…**, check for 
 |---|---|
 | **Nearby calibration folders** | Check each suggested folder. A single match may already be selected. **Keep current selection** preserves that role. **Use selected folders** applies your choices. **Skip** keeps the form unchanged. Folder names alone do not establish compatibility. |
 | **Saved work found** | **Resume saved work** continues a matching unfinished job. **Start a new job** prepares a separate attempt. Use a fresh base name if the earlier settings or outputs already exist. |
+| **Reuse verified preparation** | When the same light and calibration originals are verified from a completed job, the desktop can reuse its prepared frames and saved dark exposure and temperature decisions. Choose **Rebuild calibration and preparation** to repeat those decisions and regenerate the frames. Registration and frame selection run again. |
 | **Output file already exists** | Enter a different base name or cancel and change the output location. This also protects existing settings and log files. |
-| **Body serial unavailable** | For any supported camera, lights alone can proceed with a warning when all serials are missing and the make and model match. With calibration files, choose **Confirm same camera** only if every light and calibration frame came from the same physical body. Otherwise choose **Stop**. Without interactive confirmation, use an explicit recipe with verified metadata. |
+| **Body serial unavailable** | Lights alone can proceed with a warning when all serials are missing and the remaining camera identification metadata matches. With calibration files, choose **Confirm same camera** only if every light and calibration frame came from the same physical body. Otherwise choose **Stop**. Without interactive confirmation, use an explicit recipe with verified metadata. |
 | **Some frames exceed the shift limit** | Choose **Search larger shifts** if the camera moved but the frames still overlap. Quality checks remain active and the common field may shrink. **Keep current registrations** proceeds with the original search result. |
 | **Saved registration excluded frames** | On eligible resumed jobs, **Retry registration with larger shifts** reuses cached preparation. **Keep saved registration** preserves the previous solution. Wider searches address displacement, not inconsistent exposure or clouds. |
 | **Review frame alignment** | Follow the [selection guide](#review-frame-alignment). In Both mode, read the current stage before changing checkboxes. A saved visual review can be reused without prompting again. Start a fresh job to change the selection. |
@@ -230,30 +238,36 @@ The status bar names the current step. If it says **Waiting for…**, check for 
 | **Recoverable** | Checked for visual rotation, unchecked for shift-only alignment | A frame failed the original brightness check but passed additional geometry and brightness tests. It can contribute to the aesthetic stack only. |
 | **Rejected** | Unchecked if measured geometry exists; otherwise unavailable | A preparation check failed. A frame with a measured candidate translation may be selected after an explicit warning. User overrides are marked in the alignment report. Scientific output with manual overrides is experimental. |
 
+![Frame review table with accepted and recoverable exposures selected, and a rejected 1/2000-second exposure offering a manual override](docs/images/frame-selection.png)
+
+*The current frame-review dialog reopened with recorded measurements. The unchecked 1/2000 s exposure exceeded the 0.5-pixel independent-path disagreement limit. Selecting it and pressing **OK** opens the **Include rejected frames?** warning.*
+
+An override can introduce blur, visible seams or inconsistent radiometry. Inspect the final alignment report and compare coronal detail with a stack using the qualified selection. If empirical matching fails on an explicitly included rejected frame, the aesthetic pipeline can retain its original exposure-normalized camera response and records that fallback.
+
 **File** identifies the original. **Exposure** shows the nearest nominal shutter speed. Compare similar exposures before dropping the only frame in a bracket. **Correlation** measures the registration fit. A high correlation alone cannot establish compatible brightness. A dash means no valid measurement was available.
 
 **Median error** and **Regional error** show disagreement with the reference **before aesthetic correction**. The first summarizes overall disagreement and the second shows the worst region. An accepted frame can receive an advisory at 8% or more. Check for haze or inconsistent exposure. The strict limits are 15% overall and 20% regionally. If direct overlap is insufficient, preparation can check each link in the alignment path instead. A blank measurement does not mean zero error.
 
 **Criteria or reason** explains the outcome. For recovery, CoronaHDR checks agreement between two registration paths (normally within 0.5 native pixel), then fits a brightness gain and background adjustment. It tests the result on image blocks held out of the fit. The worst color channel must stay within 15% overall and 20% in every quadrant. Look for **matched** and **worst region** in this column. The original error columns do not change.
 
-**Off-center eclipses.** CoronaHDR centers the four quadrants on the Moon in the reference frame when its center is available. In the Canon test, dividing the image at the sensor midpoint left too little corona in some quadrants to judge the match. Centering the check on the Moon lets the app evaluate all four sides of the corona with the same error limits.
+**Off-center eclipses.** CoronaHDR centers the four quadrants on the Moon in the reference frame when its center is available. In the 63-frame test, dividing the image at the sensor midpoint left too little corona in some quadrants to judge the match. Centering the check on the Moon lets the app evaluate all four sides of the corona with the same error limits.
 
 > **Worked example.** Suppose a frame shows 23% median and 25% regional error. Its reason says `Passed held-out aesthetic checks (matched 5.0%, worst region 8.0%)`. The 23% and 25% describe the original mismatch. The 5% and 8% describe the corrected comparison. If the row is **Recoverable**, you can test it in an aesthetic stack. It remains ineligible for automatic scientific recovery.
 
 1. Save a baseline with recoverable frames unchecked. Note its base name, margin, framing and selected shutter speeds.
 2. For a comparison, use **New stack… → Load settings…**, give the run a different base name and start a fresh job. Add one recoverable frame or a small group, preferably where you have few usable exposures. Keep other choices fixed.
-3. Click **OK**. Check `Using … selected frames`, the final recovered count and `recovered_indices` in the aesthetic `report.json`. A selected frame must still pass matching during integration. Older preparations without candidate transforms require fresh preparation.
+3. Click **OK**. Check `Using … selected frames`, the final recovered count and `recovered_indices` in the aesthetic `report.json`. Qualified recovery still needs matching during integration. Explicit rejected-frame overrides are recorded separately. Older preparations without candidate transforms require fresh preparation.
 4. At equal zoom, stretch and crop, compare the limb, fine streamers, background gradients, color and gaps. Toggle filters off. Keep the extra frames only if the comparison supports them. More frames alone do not establish an improvement.
 
 #### Prominence highlight recovery
 
-The same-exposure Bayer reconstruction in `scripts/audit_bayer_peak.py` is diagnostic only. On the Nikon test sequence, the quadratic model predicted one of three clipped red sites about 32% below its recorded value. The aesthetic export retains the clipped reading wherever no other exposure passes the checks.
+The same-exposure Bayer reconstruction in `scripts/audit_bayer_peak.py` is diagnostic only. On the 26-frame test sequence, the quadratic model predicted one of three clipped red sites about 32% below its recorded value. The aesthetic export retains the clipped reading wherever no other exposure passes the checks.
 
 New aesthetic stacks enable this option under **HDR build**. With **Both**, only the aesthetic stack receives a separate estimate. The ordinary master remains the default preview. Open the additional `_aesthetic_highlights` file to inspect the result or to export that version to Eclipse Image Processor. Its `_aesthetic_highlights_mask` companion marks modified pixels with 255 and unchanged pixels with 0. Both follow the selected FITS or TIFF format. If the detector finds no eligible pixels, no companions are written.
 
 The detector looks for isolated saturation footprints up to 19 pixels across, centred from 2 pixels inside to 12 pixels outside the fitted lunar radius. It requires a red brightness drop of more than one stop next to a contributing sample from the same exposure. It rejects nearby clipping in other channels. It checks other registered exposures for valid RGB samples at least one pixel outside the fitted Moon. It normalizes each channel using nearby unsaturated pixels of similar green brightness, then checks local scatter and agreement with the recorded green and blue. The best qualifying red replaces the clipped value only if it meets the clipped lower bound. Otherwise the clipped reading remains an estimate. The blend keeps the recorded green and blue and uses one quarter of the trial feather weight. The final fraction depends on the weight of the measured stack. The shortest eligible exposure takes priority. Unsupported pixels stay unsupported.
 
-The accompanying `_aesthetic_highlights_sources.csv` lists zero-based output coordinates, input indices, visible candidate count and blend share. A blank donor and zero confidence mark a clipped fallback. Confidence ranks local agreement and is a heuristic, not a probability. The true red intensity remains unknown. Compare the estimate against the ordinary aesthetic master before using it. The thresholds are experimental and have been tested on one Nikon sequence. The temporary aesthetic report records the contributing frames and number of changed pixels under `highlight_recovery`.
+The accompanying `_aesthetic_highlights_sources.csv` lists zero-based output coordinates, input indices, visible candidate count and blend share. A blank donor and zero confidence mark a clipped fallback. Confidence ranks local agreement and is a heuristic, not a probability. The true red intensity remains unknown. Compare the estimate against the ordinary aesthetic master before using it. The thresholds are experimental and have been tested on one sequence. The temporary aesthetic report records the contributing frames and number of changed pixels under `highlight_recovery`.
 
 #### Aesthetic rotation refinement
 
@@ -350,6 +364,10 @@ Remove-Item Env:CORONAHDR_PROFILE
 
 Run a stack as usual. Open **performance.html** in the temporary job folder after processing finishes. Choose a metric and move across the chart to see which stage was running. **performance.csv** lists stage and operation totals. **performance.json** includes the individual samples. Copy these files before cleaning up the job. The desktop writes its own report on exit under `scratch/desktop-…` in the default working directory. Its console message gives the exact location.
 
+![Actual CoronaHDR performance report with a CPU core timeline, worker counts and stage wall and CPU time](docs/images/performance-report.png)
+
+*Performance report from the 63-frame run before the latest sparse-preparation improvements. The 34-minute 48-second run reached 8.93 logical CPU cores at its peak. Several disk-heavy operations averaged one to two cores. This report helped identify preparation, persistent hot-pixel processing and integration as optimization priorities.*
+
 The profiler samples roughly twice per second and checks the job folder size every five seconds. Short peaks can fall between samples. Swap and available memory cover the whole computer. Disk counters cover the process across all drives. Stage times include nested stages, and operation times add the work of concurrent threads. Adding them together double-counts work.
 
 Worker counts depend on available memory, image size and the operation. Ordered frame processing reduces concurrency under memory pressure or when swap grows rapidly. It gradually restores workers to the original budget when pressure and swap remain stable. The app preserves input order when combining results.
@@ -357,6 +375,20 @@ Worker counts depend on available memory, image size and the operation. Ordered 
 During integration and final export, the desktop warns after 60 seconds without a progress update. A slow drive or a long calculation can cause this. Keep the work and output drives connected. The warning clears when progress resumes. **Saving** and **Verifying** show progress for the current file. CoronaHDR computes a SHA-256 digest while copying and checks the saved file against it.
 
 The third rotation pass reuses aligned feature crops when memory permits. Empty bands in temporary integer FITS masks can occupy less disk space on filesystems that support sparse files. The masks retain their full dimensions and read back as zeros in those bands.
+
+##### Performance benchmarks
+
+These targeted benchmarks use real RAW acquisitions and retained preparation data on a 10-core Mac with 24 GB of RAM and external working storage. They compare individual operations before and after the recent optimizations.
+
+| Operation | Previous | Optimized |
+|---|---:|---:|
+| Decode and cache 12 bias frames | 3.13 s | 1.81 s |
+| Retrieve one bin8 matching plane | 338 ms | 3 ms |
+| Retrieve three registration views | 527 ms | 7 ms |
+| Defect overlay for a frame with 167 qualified repairs | 1,254 MiB | 416 MiB |
+| Integrate eight frames on a 2048 × 2048 crop | 6.07 s | 1.70 s |
+
+The compared pixels and masks matched exactly. The retrieval benchmarks exclude the one-time generation of cached views. The second integration pass may have benefited from the filesystem cache. At the measured per-frame storage savings, a 63-frame defect profile of this size could use approximately 50 GiB less disk space. A complete repeat of the same acquisition is needed to measure the overall runtime and storage improvements.
 
 Developers can run `uv run --locked python scripts/benchmark_resources.py` for a synthetic worker, storage and image-band comparison. The script checks numerical agreement and uses disposable files in the default scratch folder. Run it while other stacks are idle.
 
@@ -402,7 +434,7 @@ For example, `lunar-region gaps 1200`, `other gaps 30` and `unresolved saturatio
 
 | Error or symptom | Next step |
 |---|---|
-| `Processing cannot start` · `Invalid … folder` · `single Canon, Nikon or Sony RAW acquisition` | Check the named folder and item. Select a nonempty lights folder with one supported camera family. Check calibration folders too. Keep generated files and nested directories outside all inputs. |
+| `Processing cannot start` · `Invalid … folder` · `Automatic folder preparation requires a single … RAW acquisition` | Check the named folder and item. Select a nonempty lights folder with one compatible RAW acquisition. Check calibration folders too. Keep generated files and nested directories outside all inputs. |
 | `Incompatible … acquisition` · missing detector metadata | Compare model, serial, ISO, optical settings, exposure and RAW layout. Separate mismatched sessions. Use an explicit recipe only for metadata you can verify. |
 | `Camera serials differ or are missing from some files` | Check all selected folders, including calibration. Automatic processing stops when serials conflict or only some files have them. Separate camera bodies and use an explicit recipe if you can independently verify missing identity information. |
 | `No closed lunar limb` · `Incomplete lunar limb` · `Unreliable lunar exclusion fit` | Inspect the named exposure for a clipped, faint or incomplete disk. Use a clean subset with a measurable limb or supply measured geometry in an explicit recipe. Changing the final margin cannot repair a failed fit. |
@@ -428,7 +460,7 @@ In this example the cyan rim contains usable measurements. The orange corners co
 
 ## Preview and export
 
-Use **Open HDR…** or the completed preview. Expand each section by clicking its heading. Collapsing a section hides the controls and keeps their settings. The original linear master stays unchanged. Drag a stretch, saturation or filter strength slider and release it to update the preview.
+Use **Open HDR…** or the completed preview. Expand each section by clicking its heading. Collapsing a section hides the controls and keeps their settings. The original linear master stays unchanged. Drag a stretch, saturation or filter strength slider and release it to update the preview. Rendering and export progress appear in the status bar at the bottom of the window, keeping the image viewport in place.
 
 | Control | Effect |
 |---|---|
@@ -469,6 +501,7 @@ Select the original **Temporary files folder**. CoronaHDR searches both `CoronaH
 
 - **More → Resume or revise a stack…** searches the current temporary location or asks for the earlier one. In **Resume unfinished work**, check the lights folder, destination, status and job ID. A completed folder job asks for a new base name. Older jobs may request a new destination. A fully staged result may simply be copied again. To change processing settings, use **New stack… → Load settings…** and choose a new output name.
 - **More → Clean up temporary data…** lists known locations. **Add temporary folder…** includes another drive. **Remove folder from list** only stops searching that location. Reconnect drives and use **Refresh** so dependencies can be found. Right-click a folder entry to inspect it. Check the output is intact before selecting inactive jobs individually or with **Select all inactive jobs**. Locked jobs cannot be selected.
+- Sparse defect profiles depend on their original prepared frames. Keep the original preparation when retaining those profiles for inspection or reuse. A completed published master can be inspected independently of the temporary preparation.
 - **Delete selected data…** opens **Permanently delete temporary data?** Review the paths and size estimate. **No** keeps everything. **Yes** permanently removes eligible temporary data. Protected or dependent jobs can be skipped. Read **Cleanup results** or **Cleanup failed** and reconnect any unavailable folders. Deleted preparation cannot be resumed. Losing reports, masks or weights also limits inspection. **Close** leaves the cleanup window.
 - **More → About CoronaHDR** lists the application version, author, software dependencies and acknowledgments.
 
@@ -521,7 +554,7 @@ For detail checks, point `--cache` at the retained directory containing `prepare
 
 To experiment with gradual exposure changes, add `--share-entry` to `uv run --locked coronahdr aesthetic SOURCE --geometry-review REVIEW.json --output NEW_RESULT`. This CLI-only option divides each taper interval among eligible frames in proportion to their untapered reliability. Exported frame weights become normalized shares and aggregate weight is approximately one wherever supported. Compare against the default with identical geometry, frame selection and margin. The experiment needs additional disk space and processing time. It does not fill gaps or alter scientific processing.
 
-For a localized experiment, use `--adaptive-limb` instead of `--share-entry`. This requires a fitted reference disk. Within 12 pixels on either side of the fitted limb, the algorithm raises normalized shares to the power 0.6, renormalizes them to the original total weight and blends back to standard weighting with a smooth cubic taper. It leaves unsupported samples excluded. The exponent and width were selected on one Nikon sequence. Lower gradients can also indicate lost real contrast. Inspect the result before using it.
+For a localized experiment, use `--adaptive-limb` instead of `--share-entry`. This requires a fitted reference disk. Within 12 pixels on either side of the fitted limb, the algorithm raises normalized shares to the power 0.6, renormalizes them to the original total weight and blends back to standard weighting with a smooth cubic taper. It leaves unsupported samples excluded. The exponent and width were selected on one test sequence. Lower gradients can also indicate lost real contrast. Inspect the result before using it.
 
 With `--cache`, the audit also reports `detail.outer_radial` at 2.85 and 4.65 lunar radii. For each usable sector it measures agreement along 73-pixel radial segments, removes broad angular trends and compares the aligned profiles with two profiles offset by 24 pixels in either direction along the arc. Compare the paired sector scores and the number above control. Weak agreement does not establish whether faint streamers were blurred. The control is descriptive and has no significance threshold.
 

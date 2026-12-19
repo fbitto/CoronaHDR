@@ -33,6 +33,9 @@ cache/
 !/docs/images/main-workspace.png
 !/docs/images/alignment-0.png
 !/docs/images/alignment-50.png
+!/docs/images/alignment-fft-spectra.png
+!/docs/images/frame-selection.png
+!/docs/images/performance-report.png
 !/docs/images/coverage.png
 !/docs/images/seams.png
 !/docs/images/limb-seam.png
