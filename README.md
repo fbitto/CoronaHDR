@@ -6,7 +6,7 @@ CoronaHDR is a desktop application for creating linear HDR masters from brackete
 
 **Start here** · [Desktop tutorial](#desktop-tutorial) · [Which frames should I include?](#review-frame-alignment) · [What does this warning mean?](#warnings-and-decisions) · [If processing stops](#if-processing-stops)
 
-> This README follows `main`. The latest [FFT alignment diagnostics](#reading-the-fft-peak-and-replay), [manual frame selection](#review-frame-alignment) and [performance and storage improvements](#measuring-speed-and-memory) are available from source. The v0.3.0 downloads and illustrated guide predate these updates.
+> This README describes CoronaHDR v0.4.0, including [FFT alignment diagnostics](#reading-the-fft-peak-and-replay), [manual frame selection](#review-frame-alignment) and [performance and storage improvements](#measuring-speed-and-memory). The illustrated guide covers an earlier version of the desktop interface.
 
 **Author:** Francisco Bitto
 
