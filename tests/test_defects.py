@@ -37,6 +37,10 @@ def test_persistent_all_phase_spikes_confirm_but_moving_star_does_not():
     assert sorted(result['pixels_xy']) == sorted(points)
     assert result['hits'] == [4]*4
     assert all(value >= 8 for value in result['motion_px'])
+    from coronahdr.defects import DetectorObservation
+    packed = [DetectorObservation(np.flatnonzero(detected), np.packbits(valid, bitorder='little'), detected.shape)
+              for detected, valid in records]
+    assert confirm(packed, matrices, frames[0].shape) == result
 
 
 def test_no_motion_means_no_automatic_defect_claim_even_for_stationary_star():
@@ -44,6 +48,45 @@ def test_no_motion_means_no_automatic_defect_claim_even_for_stationary_star():
     result = confirm(records, matrices, frames[0].shape)
     assert result['pixels_xy'] == []
     assert result['unconfirmed_motion_count'] >= len(points)
+
+
+@pytest.mark.parametrize('mode, repair', [('scientific', False), ('aesthetic', True), ('aesthetic', False)])
+def test_sparse_preparation_reuses_only_unaffected_bands(tmp_path, mode, repair, capsys):
+    rng = np.random.default_rng(42)
+    data = rng.uniform(200, 400, (401, 137))
+    points = [[50, 95], [80, 193]]
+    for x, y in points:
+        data[y, x] = 8000
+    native = sensor(data, lunar_disk=[68, 150, 25])
+    original = CachedFrame(native.data, native.metadata, native.path, detector=True)
+    prepared = cache_prepared(original, None, None, None, tmp_path/'original', 35)
+    original_data = prepared.data.copy()
+    metadata = dict(native.metadata, auto_defect_pixels_xy=points, defect_policy=mode)
+    if mode == 'scientific':
+        metadata['defective_pixels_xy'] = points
+    else:
+        metadata.update(repair_defects_xy=points if repair else [], repair_defects_prequalified=True)
+    derived = CachedFrame(native.data, metadata, native.path, detector=True)
+    full = cache_prepared(derived, None, None, None, tmp_path/'full', 96)
+    reused = cache_prepared(derived, None, None, None, tmp_path/'reused', 96, unchanged=prepared)
+    assert not (tmp_path/'reused/data.npy').exists()
+    with np.load(tmp_path/'reused/data-patches-v1.npz') as patches:
+        assert len(patches['indices']) <= 9*len(points)
+    assert 'coverage' in json.loads((tmp_path/'reused/shared-maps.json').read_text())
+    expected_bands = 3 if mode == 'aesthetic' and not repair else 1
+    assert f'reused {expected_bands} unaffected row bands' in capsys.readouterr().out
+    np.testing.assert_array_equal(reused.data, full.data)
+    np.testing.assert_array_equal(prepared.data, original_data)
+    from coronahdr.streaming import sample_band
+    pose = np.array([[.9998, -.02, 3.2], [.02, .9998, -1.7], [0, 0, 1]])
+    np.testing.assert_array_equal(sample_band(reused.data, pose, 80, 110, 137),
+                                  sample_band(full.data, pose, 80, 110, 137))
+    assert reused.metadata == full.metadata
+    for key in full.auxiliary:
+        np.testing.assert_array_equal(reused.auxiliary[key], full.auxiliary[key])
+    with np.load(tmp_path/'full/analysis-bin8-v1.npz') as expected, np.load(tmp_path/'reused/analysis-bin8-v1.npz') as actual:
+        for key in ('image', 'usable'):
+            np.testing.assert_array_equal(actual[key], expected[key])
 
 
 def test_detector_work_cannot_be_written_to_internal_project_storage():
@@ -172,7 +215,8 @@ def test_derived_preparation_profile_is_reusable_and_original_is_immutable(tmp_p
     work.mkdir(parents=True)
     inputs, items = [], []
     for index, data in enumerate(arrays):
-        raw = sensor(data+100, active_area_xywh=[1, 1, 96, 96], state=state, defect_grid='native_unregistered')
+        raw = sensor(data+100, active_area_xywh=[1, 1, 96, 96], state=state, defect_grid='native_unregistered',
+                     source_exif={'ExposureTime': [2, 1]})
         path = tmp_path/f'light_{index}.{"fits" if state == "linear_rgb" else "tiff"}'
         write_image(path, raw.data, raw.metadata)
         frame = read_frame(path)
@@ -188,6 +232,18 @@ def test_derived_preparation_profile_is_reusable_and_original_is_immutable(tmp_p
     review = tmp_path/'review.json'
     review.write_text(json.dumps(dict(matrices_yx={str(i): a.tolist() for i, a in enumerate(matrices)},
         input_source_sha256=[item['metadata']['source_sha256'] for item in inputs])))
+    # RAW EXIF rational values are tuples when decoded and lists after the
+    # prepared metadata is saved as JSON. Both represent the same acquisition.
+    from coronahdr.pipeline import load_item
+    def raw_metadata(item, base):
+        frame = load_item(item, base)
+        frame.metadata['source_exif']['ExposureTime'] = (2, 1)
+        return frame
+    def assert_reuse(*args, **kwargs):
+        assert kwargs['unchanged'] is not None
+        return cache_prepared(*args, **kwargs)
+    monkeypatch.setattr('coronahdr.pipeline.load_item', raw_metadata)
+    monkeypatch.setattr('coronahdr.streaming.cache_prepared', assert_reuse)
     if mode == 'scientific' and state == 'linear_cfa':
         monkeypatch.setattr('coronahdr.performance.detector_workers', lambda *args: 1)
         _, serial = build_profile(source, review, list(range(4)), tmp_path/'serial-check', mode, apply_policy=False, work_directory=tmp_path)

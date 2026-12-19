@@ -68,7 +68,7 @@ def write_review(source, output, *, indices=None, settings=RotationSettings(), t
 
     def auxiliary(index, factor=2):
         frame = frames[index]
-        green = replace(frame, data=frame.data[..., 1], metadata=dict(frame.metadata, state='linear_mono'))
+        green = replace(frame, data=frame.data[..., 1], metadata=dict(frame.metadata, state='linear_mono', registration_channel='green'))
         result = registration_auxiliary(green, factor, roi)
         release_pages(frame)
         return result
@@ -211,7 +211,8 @@ def write_review(source, output, *, indices=None, settings=RotationSettings(), t
                 return aligned_feature(auxiliary(index), poses[str(index)], roi, origin)
 
             # Freeze contributors before changing any pose. Bound memory on long sequences.
-            trusted = [i for i in requested if decisions[str(i)]['status'] == 'rotated']
+            trusted = [i for i in requested if decisions[str(i)]['status'] == 'rotated'
+                       and str(i) not in translations.get('manual_frame_overrides', {})]
             anchors = {}
             if trusted:
                 anchors[ref] = aligned_feature(reference, poses[str(ref)], roi, origin)
@@ -348,11 +349,13 @@ def write_review(source, output, *, indices=None, settings=RotationSettings(), t
                  measurements=candidates[i][1] if i in candidates else metrics.get(str(i), {}))
             for i in requested]
     selected_candidates = set(review_frames(rows))
+    manual_overrides = {}
     for index, (matrix, quality, reason) in candidates.items():
         choice = 'Include experimental frame' if index in selected_candidates else 'Exclude frame'
         quality = dict(quality, user_decision=choice, rejection_criteria=reason)
         if index in selected_candidates:
             poses[str(index)] = matrix.tolist()
+            manual_overrides[str(index)] = dict(reason=reason, matrix_yx=matrix.tolist())
             metrics[str(index)] = dict(path=[index, ref], reference=False, matrix_yx=matrix.tolist(), **quality)
             edges.append(dict(parent=ref, child=index, accepted=True, quality=quality))
             print(f'WARNING: Frame {index} included by user despite AEL-style alignment criteria: {reason}', flush=True)
@@ -367,6 +370,8 @@ def write_review(source, output, *, indices=None, settings=RotationSettings(), t
         factor=report['recipe']['processing']['registration_bin'], roi_xywh=roi,
         alignment="ael_visual", rotation_settings=vars(settings),
         qualification='AEL-style visual alignment; no independent graph or distortion correction; not scientific geometry')
+    if manual_overrides:
+        review['manual_frame_overrides'] = manual_overrides
     with output.open('x') as stream:
         stream.write(json.dumps(review, indent=2, allow_nan=False)+'\n')
     return output

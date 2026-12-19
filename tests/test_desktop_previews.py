@@ -441,3 +441,33 @@ def test_zoom_selection_persists_after_focus_moves():
     widget.set_zoom(.5)
     assert widget.zoom_buttons[.5].isChecked() and not widget.zoom_buttons[2.].isChecked()
     widget.close()
+
+
+def test_preview_activity_uses_bottom_status_bar_without_shifting_view():
+    from coronahdr.desktop import CoronaWindow
+    app = QApplication.instance() or QApplication([])
+    window = CoronaWindow()
+    window.resize(1150, 780)
+    window.show()
+    app.processEvents()
+    preview = window.hdr_preview
+    assert preview.activity.parentWidget() is window.statusBar()
+    assert preview.activity.isHidden()
+    view = preview.views['corona']
+    before = view.geometry()
+    before_global = view.mapToGlobal(view.rect().topLeft())
+    preview.tasks.add(object())
+    preview.update_activity()
+    app.processEvents()
+    assert preview.activity.isVisible()
+    assert 'Rendering HDR preview' in preview.activity_label.text()
+    assert view.geometry() == before
+    assert view.mapToGlobal(view.rect().topLeft()) == before_global
+    assert preview.activity.mapToGlobal(preview.activity.rect().topLeft()).y() > before_global.y() + view.height()
+    preview.tasks.clear()
+    preview.update_activity()
+    app.processEvents()
+    assert preview.activity.isHidden()
+    assert view.geometry() == before
+    assert view.mapToGlobal(view.rect().topLeft()) == before_global
+    window.close()

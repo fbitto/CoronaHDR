@@ -42,7 +42,7 @@ def radiometry(reference, moving, displacement):
 
 
 def solve_translations(auxiliaries, reference, factor, max_shift, bridges=True, cycle_tolerance=.5, geometry_photometry=False,
-                       *, preview=None):
+                       *, preview=None, workers=1):
     n = len(auxiliaries)
     if not 0 <= reference < n:
         raise ValueError('Invalid registration reference')
@@ -51,39 +51,51 @@ def solve_translations(auxiliaries, reference, factor, max_shift, bridges=True, 
     failures, edges, attempts = {}, {}, []
     surfaces = {}
     pending = set(range(n))-{reference}
+    from itertools import islice
+    from .performance import ordered_map
+
+    def measure(pair):
+        parent, child = pair
+        options = {'fit_photometry': True} if geometry_photometry else {}
+        if preview is not None:
+            options['preview'] = {}
+        try:
+            delta, quality = register(auxiliaries[parent], auxiliaries[child], max_shift/factor, **options)
+            delta = delta*factor
+            quality['radiometry'] = radiometry(auxiliaries[parent], auxiliaries[child], delta/factor)
+            return (delta, quality), dict(parent=parent, child=child, accepted=True, **quality), options.get('preview') if 'scores' in options.get('preview', {}) else None
+        except ValueError as error:
+            return str(error), dict(parent=parent, child=child, accepted=False, reason=str(error)), None
+
     print(f'Registering translations: {len(solved)}/{n} frames', flush=True)
     while pending:
         progress = False
         for child in sorted(pending, key=lambda i: abs(np.log(auxiliaries[i].scale/auxiliaries[reference].scale))):
             parents = [reference] if not bridges else sorted(solved, key=lambda i: abs(np.log(auxiliaries[i].scale/auxiliaries[child].scale)))
             candidates = []
-            for parent in parents:
-                if (parent, child) in edges:
-                    outcome = edges[parent, child]
-                else:
-                    try:
-                        options = {'fit_photometry': True} if geometry_photometry else {}
-                        if preview is not None:
-                            options['preview'] = {}
-                        delta, quality = register(auxiliaries[parent], auxiliaries[child], max_shift/factor, **options)
-                        delta = delta*factor
-                        quality['radiometry'] = radiometry(auxiliaries[parent], auxiliaries[child], delta/factor)
-                        outcome = (delta, quality)
-                        if preview is not None and 'scores' in options['preview']:
-                            surfaces[parent, child] = options['preview']['scores']
-                        attempts.append(dict(parent=parent, child=child, accepted=True, **quality))
-                    except ValueError as error:
-                        outcome = str(error)
-                        attempts.append(dict(parent=parent, child=child, accepted=False, reason=str(error)))
-                    edges[parent, child] = outcome
-                if isinstance(outcome, str):
-                    failures[child] = outcome
-                    continue
-                delta, quality = outcome
-                composed = solved[parent]+delta
-                candidates.append((parent, composed, quality))
-                if len(candidates) == 2:
+            # Compare at most the two needed paths concurrently, retaining the
+            # original parent order and committing the graph only on this thread.
+            parent_iter = iter(parents)
+            while len(candidates) < 2:
+                batch = list(islice(parent_iter, min(workers, 2-len(candidates))))
+                if not batch:
                     break
+                missing = [(parent, child) for parent in batch if (parent, child) not in edges]
+                if missing:
+                    measured = list(ordered_map(measure, missing, min(workers, len(missing))))
+                    for pair, (outcome, attempt, surface) in zip(missing, measured):
+                        edges[pair] = outcome
+                        attempts.append(attempt)
+                        if surface is not None:
+                            surfaces[pair] = surface
+                for parent in batch:
+                    outcome = edges[parent, child]
+                    if isinstance(outcome, str):
+                        failures[child] = outcome
+                        continue
+                    delta, quality = outcome
+                    composed = solved[parent]+delta
+                    candidates.append((parent, composed, quality))
             if not candidates:
                 continue
             disagreement = None
@@ -98,7 +110,9 @@ def solve_translations(auxiliaries, reference, factor, max_shift, bridges=True, 
                 path=[child, *metrics[parent]['path']], cycle_disagreement_px=disagreement,
                 consistency_status='two paths checked' if disagreement is not None else 'single path; no independent cycle available')
             if (parent, child) in surfaces:
-                preview(metrics[child], composed-solved[parent], surfaces[parent, child])
+                surface = surfaces[parent, child]
+                extra = {'lag': surface.get('lag')} if getattr(preview, 'accepts_lag', False) else {}
+                preview(metrics[child], composed-solved[parent], surface['scores'], **extra)
             for candidate, *_ in candidates:
                 surfaces.pop((candidate, child), None)
             pending.remove(child)
@@ -109,15 +123,19 @@ def solve_translations(auxiliaries, reference, factor, max_shift, bridges=True, 
     return solved, metrics, [dict(index=i, reason=failures.get(i, 'No reliable bridge path')) for i in sorted(pending)], attempts
 
 
-def qualify_radiometry(auxiliaries, solved, metrics, reference, factor, attempts):
+def qualify_radiometry(auxiliaries, solved, metrics, reference, factor, attempts, *, workers=1):
     """Recheck each composed transform against unmodified reference radiance."""
     rejected, checks = [], {}
     accepted = {reference: solved[reference]}
     print(f'Checking reference radiometry: 1/{len(solved)} frames', flush=True)
-    for index, displacement in solved.items():
-        if index == reference:
-            continue
-        check = radiometry(auxiliaries[reference], auxiliaries[index], displacement/factor)
+    from .performance import ordered_map
+
+    def check_frame(index):
+        return radiometry(auxiliaries[reference], auxiliaries[index], solved[index]/factor)
+
+    indices = [index for index in solved if index != reference]
+    for index, check in zip(indices, ordered_map(check_frame, indices, workers)):
+        displacement = solved[index]
         checks[index] = check
         if check.get('status') == 'insufficient overlap':
             path = metrics[index]['path']

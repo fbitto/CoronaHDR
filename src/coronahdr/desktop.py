@@ -15,7 +15,7 @@ import tifffile
 from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, QRunnable, QThreadPool, QTimer, Qt, QUrl, Signal
 from PySide6.QtGui import QPixmap, QDesktopServices, QFontDatabase, QImage, QTextCursor
 from PySide6.QtWidgets import (QAbstractButton, QApplication, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QGridLayout, QHBoxLayout,
-    QLabel, QLineEdit, QMainWindow, QPlainTextEdit, QProgressBar, QPushButton,
+    QLabel, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
     QSizePolicy, QScrollArea, QSplitter, QStyle, QTableWidget, QTableWidgetItem, QTextBrowser, QMenu, QVBoxLayout, QWidget)
 
 from .desktop_paths import ask_choice, ask_text, choose_directory, choose_output_folder
@@ -32,7 +32,7 @@ def review_alignment_frames(parent, rows, *, conservative=False):
     dialog.resize(1000, 550)
     layout = QVBoxLayout(dialog)
     note = QLabel('Review preparation results and choose qualified frames. The reference is required. '
-        'Recoverable frames passed aesthetic matching. Rotation refinement selects them by default. Rejected frames cannot be selected.' if conservative else
+        'Recoverable frames passed aesthetic matching. Rotation refinement selects them by default. Rejected frames with measured geometry may be selected after a warning; unusable fits remain unavailable.' if conservative else
         'Review alignment results. Candidate frames are excluded unless checked. '
         'Including them relaxes the displayed alignment checks for those frames only. '
         'Misalignment can blur or double coronal detail and affect hot-pixel detection. '
@@ -58,13 +58,18 @@ def review_alignment_frames(parent, rows, *, conservative=False):
         table.horizontalHeaderItem(5).setToolTip('Reference-level median radiometric disagreement; the scientific gate is 15%.')
         table.horizontalHeaderItem(6).setToolTip('Largest reference-level regional disagreement; the scientific gate is 20%.')
     table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+    def can_select(row):
+        return (row['status'] in ('accepted', 'recoverable') or
+                (row['status'] == 'rejected' and row.get('allow_override') is True)) if conservative else row['status'] == 'candidate'
     for row_number, row in enumerate(rows):
         item = QTableWidgetItem()
-        selectable = row['status'] in ('accepted', 'recoverable') if conservative else row['status'] == 'candidate'
+        selectable = can_select(row)
         item.setFlags((Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable)
                       if selectable and not row.get('reference') else Qt.ItemFlag.NoItemFlags)
         item.setCheckState(Qt.CheckState.Checked if conservative and (row['status'] == 'accepted' or row.get('include_recovered')) else Qt.CheckState.Unchecked)
         item.setToolTip('The reference defines alignment and must remain included.' if row.get('reference') else
+                        f'Warning: {row["reason"]}. Explicitly include this rejected frame using its measured geometry.'
+                        if selectable and row['status'] == 'rejected' else
                         table.horizontalHeaderItem(0).toolTip() if selectable else row['reason'])
         table.setItem(row_number, 0, item)
         measurements = row.get('measurements', {})
@@ -79,6 +84,8 @@ def review_alignment_frames(parent, rows, *, conservative=False):
             rotation = f'{100*measurements["median_error"]:.1f}%' if rotation != '—' else rotation
             difference = f'{100*measurements["regional_error"]:.1f}%' if difference != '—' else difference
         reason = row['reason']
+        if selectable and row['status'] == 'rejected':
+            reason += ' (manual override available; quality warning)'
         if measurements.get('matched_error') is not None:
             reason += (f" (matched {measurements['matched_error']:.1%}, "
                        f"worst region {measurements['matched_regional_error']:.1%})")
@@ -96,10 +103,20 @@ def review_alignment_frames(parent, rows, *, conservative=False):
     buttons.accepted.connect(dialog.accept)
     buttons.rejected.connect(dialog.reject)
     layout.addWidget(buttons)
-    if dialog.exec() != QDialog.DialogCode.Accepted:
-        return None
-    return [row['index'] for i, row in enumerate(rows)
-            if row['status'] in (('accepted', 'recoverable') if conservative else ('candidate',)) and table.item(i, 0).checkState() == Qt.CheckState.Checked]
+    while dialog.exec() == QDialog.DialogCode.Accepted:
+        selected = [row for i, row in enumerate(rows) if can_select(row) and table.item(i, 0).checkState() == Qt.CheckState.Checked]
+        overridden = [row for row in selected if row['status'] == 'rejected']
+        if overridden:
+            entries = '\n'.join(f'{row["filename"]}: {row["reason"]}' for row in overridden)
+            answer = QMessageBox.warning(dialog, 'Include rejected frames?',
+                f'{len(overridden)} selected frame(s) failed preparation checks. Including them may cause blur, seams, '
+                f'or inaccurate radiometry. Empirical matching may fall back to original response if a fit fails. '
+                f'A scientific result with overrides is experimental.\n\n{entries}',
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
+            if answer != QMessageBox.StandardButton.Yes:
+                continue
+        return [row['index'] for row in selected]
+    return None
 
 
 def exposure_labels(value):
@@ -537,6 +554,14 @@ class CoronaWindow(QMainWindow):
         self.setCentralWidget(splitter)
         self.statusBar().addWidget(self.elapsed_label)
         self.statusBar().addWidget(self.status, 1)
+        # Preview rendering and export activity belongs with stack progress,
+        # outside the image layout. Keep the status bar's height stable.
+        preview_activity = self.hdr_preview.activity
+        policy = preview_activity.sizePolicy()
+        policy.setRetainSizeWhenHidden(False)
+        preview_activity.setSizePolicy(policy)
+        self.statusBar().addPermanentWidget(preview_activity)
+        self.statusBar().setMinimumHeight(preview_activity.sizeHint().height() + 4)
         self.statusBar().addPermanentWidget(self.progress)
         self.statusBar().addPermanentWidget(self.cancel_button)
         self.cancel_button.hide()
@@ -1129,7 +1154,8 @@ class CoronaWindow(QMainWindow):
                 if selected:
                     self.frame_counts = {label:sum(r['status']==k and r['index'] in selected for r in rows)
                         for label,k in [('accepted','accepted'),('recovered','recoverable')]}
-                    self.frame_counts['rejected'] = sum(r['status']=='rejected' for r in rows)
+                    self.frame_counts['overridden'] = sum(r['status']=='rejected' and r['index'] in selected for r in rows)
+                    self.frame_counts['rejected'] = sum(r['status']=='rejected' and r['index'] not in selected for r in rows)
                     self.update_timeline()
                 self.process.write((json.dumps(selected)+'\n').encode('utf-8'))
                 self.show_activity('Continuing processing…' if selected is not None else 'Selection cancelled…')

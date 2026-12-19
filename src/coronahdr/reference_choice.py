@@ -55,11 +55,13 @@ def rank_frames(images, inputs, recipe, factor):
     roi = recipe['processing'].get('registration_roi_xywh') or (0, 0)
     automatic = recipe['processing'].get('automatic_reference', recipe.get('reference'))
     entries, footprints, samples = [], [], []
-    count = sum(frame is not None for frame in images)
+    from .performance import workers_for, ordered_map
+    indices = [i for i, frame in enumerate(images) if frame is not None]
+    count = len(indices)
     print(f'Ranking reference candidates: 0/{count} frames', flush=True)
-    for i, frame in enumerate(images):
-        if frame is None:
-            continue
+
+    def measure(i):
+        frame = images[i]
         metadata = {**recipe['frames'][i].get('overrides', {}), **inputs[i]['metadata']}
         mono = frame.mono
         h, w = mono.shape
@@ -79,9 +81,10 @@ def rank_frames(images, inputs, recipe, factor):
         # Compare the same coarse field relative to the Moon across all frames.
         dy, dx = np.mgrid[-.5:.5:96j, -.5:.5:96j]
         iy, ix = np.rint(y+dy*h).astype(int), np.rint(x+dx*w).astype(int)
-        footprints.append((iy>=0)&(iy<h)&(ix>=0)&(ix<w)&good[iy.clip(0,h-1), ix.clip(0,w-1)])
+        footprint = (iy>=0)&(iy<h)&(ix>=0)&(ix<w)&good[iy.clip(0,h-1), ix.clip(0,w-1)]
         mask = binary_erosion(good & ring, iterations=4)
         signal = np.log(np.where(good, mono, 1)).astype(np.float32)
+        bracket_sample = None
         if disk:
             # Compare the same annulus as the empirical match. Remove the smooth
             # radial trend so a bright, featureless halo cannot dominate.
@@ -94,7 +97,7 @@ def rank_frames(images, inputs, recipe, factor):
             bins = (radial*10).astype(int)
             means = np.bincount(bins[valid],sample[valid],minlength=60)/np.maximum(
                 np.bincount(bins[valid],minlength=60),1)
-            samples.append(np.where(valid,sample-means[bins],np.nan))
+            bracket_sample = np.where(valid,sample-means[bins],np.nan)
         fine = gaussian_filter(signal, 1)
         structure = np.abs(fine-gaussian_filter(signal, 2))[mask]
         noise = np.abs(signal-fine)[mask]
@@ -105,13 +108,23 @@ def rank_frames(images, inputs, recipe, factor):
         near = float((good & inner).sum()/max(1,inner.sum()))
         usable = 2*near*broad/max(1e-12,near+broad)
         stride = max(1,(max(w,h)+479)//480)
-        entries.append(dict(index=i, name=Path(inputs[i]['path']).name,
+        entry = dict(index=i, name=Path(inputs[i]['path']).name,
             automatic=i == automatic, thumbnail=png(thumbnail(frame,stride)),
             step_px=factor*stride, origin_xy=[v+(factor-1)/2 for v in roi[:2]],
             detail=detail, usable=usable, inner_fraction=near, field_fraction=broad,
             exposure=float(metadata.get('exposure_s') or frame.scale),
-            limb=metadata.get('lunar_mask_fit_median_residual_px'), eligible=bool(mask.sum()>=256)))
-        print(f'Ranking reference candidates: {len(entries)}/{count} frames — {entries[-1]["name"]}', flush=True)
+            limb=metadata.get('lunar_mask_fit_median_residual_px'), eligible=bool(mask.sum()>=256))
+        return entry, footprint, bracket_sample
+
+    if not indices:
+        raise ValueError('No registration images available for reference ranking')
+    workers = workers_for('reference ranking', count, max(images[i].data.size for i in indices)*96 + (32 << 20))
+    for entry, footprint, sample in ordered_map(measure, indices, workers):
+        entries.append(entry)
+        footprints.append(footprint)
+        if sample is not None:
+            samples.append(sample)
+        print(f'Ranking reference candidates: {len(entries)}/{count} frames — {entry["name"]}', flush=True)
     common = np.mean(footprints, axis=0)
     median = np.median(np.log([r['exposure'] for r in entries]))
     for row, footprint in zip(entries, footprints):

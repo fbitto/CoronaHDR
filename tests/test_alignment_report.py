@@ -165,15 +165,20 @@ def test_fresh_picker_does_not_inherit_manual_reference(tmp_path, monkeypatch):
     prepare_canon({},tmp_path,tmp_path/'new',pick_reference=True,reference_cache=cache)
 
 
-def test_clipped_inner_corona_reduces_usable_score():
+def test_clipped_inner_corona_reduces_usable_score(monkeypatch):
     a = np.full((224,224),250.)
     y,x = np.indices(a.shape)
     clipped = np.where(np.hypot(y-112,x-112)<46,1100.,a)
     meta = dict(state='linear_mono',exposure_s=1.,white_level=1000.,low_signal=0.,
                 black_level=64.,black_subtracted=True,response_group='fixed',lunar_disk=[112,112,35])
     frames = [Frame(im,meta.copy(),Path(str(i))) for i,im in enumerate([a,clipped])]
-    ranked = rank_frames(frames,[dict(metadata=meta,path=str(i)) for i in range(2)],
-                         dict(frames=[{},{}],reference=1,processing={}),1)
+    inputs = [dict(metadata=meta,path=str(i)) for i in range(2)]
+    recipe = dict(frames=[{},{}],reference=1,processing={})
+    monkeypatch.setattr('coronahdr.performance.workers_for', lambda *args, **kwargs: 1)
+    serial = rank_frames(frames, inputs, recipe, 1)
+    monkeypatch.setattr('coronahdr.performance.workers_for', lambda *args, **kwargs: 2)
+    ranked = rank_frames(frames, inputs, recipe, 1)
+    assert ranked == serial
     assert ranked[0]['index']==0
     assert ranked[1]['inner_fraction'] < .05
     assert ranked[1]['field_fraction'] > .85

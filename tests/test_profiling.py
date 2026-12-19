@@ -63,3 +63,15 @@ def test_reporting_error_does_not_change_job_result(monkeypatch, tmp_path):
     with profiling.profile(target):
         pass
     assert target.read_text() == 'keep'
+
+
+def test_resource_backoff_recovers_when_pressure_stabilizes(monkeypatch, capsys):
+    from itertools import count
+    observations = iter([(True, 0), *[(False, 0)]*30])
+    monkeypatch.setattr(performance, '_pressure', lambda: next(observations, (False, 0)))
+    ticks = count(0, 3)
+    monkeypatch.setattr(performance.time, 'monotonic', lambda: next(ticks))
+    assert list(performance.ordered_map(lambda i: i*i, range(16), 4)) == [i*i for i in range(16)]
+    output = capsys.readouterr().out
+    assert 'memory pressure: <lambda> workers=1' in output
+    assert 'memory pressure recovered: <lambda> workers=4' in output

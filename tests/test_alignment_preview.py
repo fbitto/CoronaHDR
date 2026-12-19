@@ -1,5 +1,6 @@
 """Parity of the measured FFT peak and the main-viewport registration replay."""
 import os
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -31,6 +32,15 @@ def test_replay_preserves_registration_and_restores_hdr(tmp_path, monkeypatch, c
     assert record['path'] == [3, 9]
     assert record['coarse'] == [-12, 20]
     assert record['scores'][32, 32] == record['scores'].max()
+    frequency = record['frequency']
+    assert frequency['spectra'].shape == frequency['phase'].shape == (2, 128, 160)
+    dy, dx = np.asarray(record['coarse'], dtype=int)//record['factor']
+    low_y, _, low_x, _ = frequency['bounds_yx']
+    assert frequency['lag'][dy-low_y, dx-low_x] == frequency['lag'].max()
+    from coronahdr.alignment_report import load_pairs
+    offline = load_pairs(tmp_path/'alignment', 9)[0]
+    assert len(offline['frequency']['images']) == 4
+    json.dumps(offline, allow_nan=False)
     np.testing.assert_allclose(record['refined'], live[0][1])
     event = capsys.readouterr().out
     alignment_events = [line for line in event.splitlines() if line.startswith('CORONAHDR_ALIGNMENT ')]
@@ -46,6 +56,8 @@ def test_replay_preserves_registration_and_restores_hdr(tmp_path, monkeypatch, c
     app.processEvents()
     view = window.alignment_view
     assert view.isVisible() and not window.hdr_preview.isVisible() and view.timer.isActive()
+    assert view.frequency.isVisible()
+    assert 'ΔX +20 px · ΔY -12 px' in view.frequency.calculation.text()
     view.pause()
     view.slider.setValue(0)
     before = view.overlay.image.copy()
@@ -69,3 +81,20 @@ def test_masked_fft_ties_preserve_solver_convention():
     np.testing.assert_array_equal(_coarse_shift(image, image, mask, mask, preview),
                                   _coarse_shift(image, image, mask, mask, None))
     assert not preview
+
+
+def test_older_alignment_record_keeps_two_panel_replay(tmp_path, monkeypatch):
+    from coronahdr.desktop_alignment import AlignmentView
+    import base64
+    path = tmp_path/'pair-000001-000000-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.json'
+    values = np.full((2,32,32),100,np.uint8)
+    record = dict(path=[1,0],factor=4,step=4,shape=[32,32],images=base64.b64encode(values.tobytes()).decode(),
+                  scores=np.eye(5).tolist(),coarse=[0.,0.],refined=[0.,0.],total=[0.,0.])
+    path.write_text(json.dumps(record))
+    app = QApplication.instance() or QApplication([])
+    view = AlignmentView()
+    view.show(); view.add_pair(path); app.processEvents()
+    assert view.pair['path'] == [1,0]
+    assert view.frequency.isHidden()
+    assert not view.overlay.image.isNull()
+    view.close()

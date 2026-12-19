@@ -2224,6 +2224,19 @@ def test_storage_watch_recovers_and_honors_cancel(app, tmp_path):
     window.close()
 
 
+@pytest.mark.parametrize('profile, checked', [(None, True), ('1', True), ('0', False)])
+def test_performance_report_default(app, monkeypatch, profile, checked):
+    from PySide6.QtWidgets import QMenu
+    from coronahdr.desktop_performance import PerformanceBar
+    if profile is None:
+        monkeypatch.delenv('CORONAHDR_PROFILE', raising=False)
+    else:
+        monkeypatch.setenv('CORONAHDR_PROFILE', profile)
+    menu = QMenu()
+    bar = PerformanceBar(menu)
+    assert bar.record.isChecked() == checked
+
+
 def test_performance_bar_tracks_worker_and_resets_rates(app, tmp_path, monkeypatch):
     from types import SimpleNamespace
     from PySide6.QtCore import QProcessEnvironment
@@ -2318,3 +2331,27 @@ for i in range(1, 7):
             window.process.waitForFinished(5000)
         bar.stop()
         window.close()
+
+
+def test_rejected_frame_override_requires_warning_confirmation(app, monkeypatch):
+    import coronahdr.desktop as module
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QDialog, QTableWidget, QMessageBox
+    rows = [dict(index=0, filename='reference.nef', status='accepted', reference=True, reason='Passed'),
+            dict(index=1, filename='candidate.nef', status='rejected', allow_override=True, reason='Gain outside preferred range'),
+            dict(index=2, filename='failed.nef', status='rejected', allow_override=False, reason='No measured alignment')]
+    warnings = []
+    def select(dialog):
+        table = dialog.findChild(QTableWidget)
+        assert table.item(1,0).flags() & Qt.ItemFlag.ItemIsUserCheckable
+        assert table.item(1,0).checkState() == Qt.CheckState.Unchecked
+        assert not table.item(2,0).flags() & Qt.ItemFlag.ItemIsUserCheckable
+        table.item(1,0).setCheckState(Qt.CheckState.Checked)
+        return QDialog.DialogCode.Accepted
+    monkeypatch.setattr(QDialog, 'exec', select)
+    def warning(parent, title, text, *args):
+        warnings.append(text)
+        return QMessageBox.StandardButton.Yes
+    monkeypatch.setattr(QMessageBox, 'warning', warning)
+    assert module.review_alignment_frames(None, rows, conservative=True) == [0, 1]
+    assert 'candidate.nef' in warnings[0] and 'Gain outside preferred range' in warnings[0]

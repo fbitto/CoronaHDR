@@ -15,6 +15,9 @@ def test_detector_workers_obey_memory_cpu_and_work_limits(monkeypatch):
     assert detector_workers((3728, 5600), 26) == 3
     assert detector_workers((5000, 7300), 63) == 1
     assert detector_workers((96, 96), 1) == 1
+    monkeypatch.setenv('CORONAHDR_PERFORMANCE', 'maximum')
+    monkeypatch.setattr(performance, 'available_memory', lambda: int(8.8*1024**3))
+    assert detector_workers((3728, 5600), 26, cfa=True) == 3
     monkeypatch.setattr(performance, 'available_memory', lambda: 1024**3)
     assert detector_workers((3728, 5600), 26) == 1
     monkeypatch.setattr(os, 'cpu_count', lambda: 1)
@@ -106,20 +109,47 @@ def test_registration_input_workers_scale_with_system_resources(monkeypatch):
 
 
 def test_light_preparation_workers_scale_with_image_size_and_resources(monkeypatch):
+    from types import SimpleNamespace
     from coronahdr import performance
+    from coronahdr.streaming import light_preparation_memory
     monkeypatch.setattr(os, 'cpu_count', lambda: 24)
     monkeypatch.setattr(performance, 'available_memory', lambda: 48 << 30)
-    small = 24_000_000*64 + (256 << 20)
-    large = 48_000_000*64 + (256 << 20)
-    for mode, small_workers, large_workers in [('automatic', 17, 9), ('balanced', 11, 6),
-                                                ('maximum', 17, 9)]:
+    def budget(height, width):
+        pixels = height*width
+        frame = SimpleNamespace(data=SimpleNamespace(shape=(height, width), nbytes=pixels*2, size=pixels),
+                                metadata=dict(state='linear_cfa'))
+        return light_preparation_memory(frame, 96)
+    small, small_shared = budget(4000, 6000)
+    large, large_shared = budget(6000, 8000)
+    for mode, small_workers, large_workers in [('automatic', 23, 14), ('balanced', 12, 9),
+                                                ('maximum', 23, 14)]:
         monkeypatch.setenv('CORONAHDR_PERFORMANCE', mode)
-        assert performance.workers_for('light preparation', 30, small) == small_workers
-        assert performance.workers_for('light preparation', 30, large) == large_workers
-        assert performance.workers_for('light preparation', 3, small) == 3
+        assert performance.workers_for('light preparation', 30, small, shared=small_shared) == small_workers
+        assert performance.workers_for('light preparation', 30, large, shared=large_shared) == large_workers
+        assert performance.workers_for('light preparation', 3, small, shared=small_shared) == 3
     monkeypatch.setattr(os, 'cpu_count', lambda: 4)
-    assert performance.workers_for('light preparation', 30, small) == 3
+    assert performance.workers_for('light preparation', 30, small, shared=small_shared) == 3
     monkeypatch.setattr(performance, 'available_memory', lambda: 2 << 30)
-    assert performance.workers_for('light preparation', 30, small) == 1
+    assert performance.workers_for('light preparation', 30, small, shared=small_shared) == 1
     monkeypatch.setattr(performance, 'available_memory', lambda: None)
-    assert performance.workers_for('light preparation', 30, small) == 1
+    assert performance.workers_for('light preparation', 30, small, shared=small_shared) == 1
+
+
+def test_tiled_light_preparation_uses_more_than_one_worker_on_24_gib_mac(monkeypatch):
+    from types import SimpleNamespace
+    from coronahdr import performance
+    from coronahdr.streaming import light_preparation_memory
+    pixels = 5463*8192
+    frame = SimpleNamespace(data=SimpleNamespace(shape=(5463, 8192), nbytes=pixels*2, size=pixels),
+                            metadata=dict(state='linear_cfa'))
+    task_bytes, shared = light_preparation_memory(frame, 96)
+    monkeypatch.setattr(os, 'cpu_count', lambda: 10)
+    monkeypatch.setattr(performance, 'available_memory', lambda: int(8.09*(1 << 30)))
+    monkeypatch.setenv('CORONAHDR_PERFORMANCE', 'automatic')
+    assert performance.workers_for('light preparation', 63, pixels*64+(256 << 20)) == 1
+    assert performance.workers_for('light preparation', 63, task_bytes, shared=shared) == 2
+    monkeypatch.setenv('CORONAHDR_PERFORMANCE', 'balanced')
+    assert performance.workers_for('light preparation', 63, task_bytes, shared=shared) == 1
+    monkeypatch.setenv('CORONAHDR_PERFORMANCE', 'automatic')
+    monkeypatch.setattr(performance, 'available_memory', lambda: 2 << 30)
+    assert performance.workers_for('light preparation', 63, task_bytes, shared=shared) == 1

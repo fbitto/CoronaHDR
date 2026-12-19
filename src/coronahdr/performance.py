@@ -79,8 +79,10 @@ def detector_workers(shape, count, cfa=False):
         if available is None:
             return 1
         pixels = int(shape[0])*int(shape[1])*(int(shape[2]) if len(shape) == 3 else 1)
-        # CFA scans process one quarter-resolution phase at a time.
-        per_frame = max(pixels*(80 if cfa else 96), 1)
+        # The CFA scan retains the native frame, calibrated values and masks,
+        # but computes the median/residual scratch one quarter-resolution phase
+        # at a time. Leave the larger allowance for mono and RGB scans.
+        per_frame = max(pixels*(64 if cfa else 96), 1)
         budget = min(int(memory*.25), int(available*(.4 if preset() == 'balanced' else .5)))
         return max(1, min(count, _cpu_limit(), budget//per_frame))
     except (OSError, ValueError, KeyError, TypeError):
@@ -125,7 +127,9 @@ def workers_for(name, count, task_bytes, cap=None, shared=0):
     budget = (available or 0)*(2 if mode == 'balanced' else 3)//5 - shared
     workers = max(1, min(count, cap, cpu_limit, budget//max(1, task_bytes)))
     profiling.workers(name, workers)
-    print(f'PERFORMANCE {name}: workers={workers}, available_memory={format_size(available)}', flush=True)
+    print(f'PERFORMANCE {name}: workers={workers}, available_memory={format_size(available)}, '
+          f'task_memory={format_size(task_bytes)}, shared_memory={format_size(shared)}, '
+          f'worker_budget={format_size(max(0, budget))}', flush=True)
     return workers
 
 
@@ -155,15 +159,24 @@ def ordered_map(function, items, workers):
     if high:
         profiling.backoff(function, limit)
     check_at = time.monotonic()+2
+    stable_checks = 0
     pending = deque()
     iterator = iter(items)
     with ThreadPoolExecutor(max_workers=workers) as pool:
         while True:
-            if limit > 1 and time.monotonic() >= check_at:
+            if time.monotonic() >= check_at:
                 high, current = _pressure()
                 if high or current-swap >= 64 << 20:
-                    limit = max(1, limit//2)
-                    profiling.backoff(function, limit)
+                    stable_checks = 0
+                    if limit > 1:
+                        limit = max(1, limit//2)
+                        profiling.backoff(function, limit)
+                elif limit < workers:
+                    stable_checks += 1
+                    if stable_checks >= 3:
+                        limit += 1
+                        stable_checks = 0
+                        profiling.backoff(function, limit, recovering=True)
                 swap = current
                 check_at = time.monotonic()+2
             while len(pending) < limit:

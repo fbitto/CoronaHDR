@@ -3,6 +3,7 @@ import json
 import shutil
 import hashlib
 import platform
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -59,18 +60,32 @@ def candidates(data, valid, *, cfa=True):
     return found, eligible
 
 
+@dataclass
+class DetectorObservation:
+    indices: np.ndarray
+    eligible_bits: np.ndarray
+    shape: tuple
+
+    def eligible_at(self, ids):
+        return (self.eligible_bits[ids//8] & (1 << (ids % 8))) != 0
+
+
 def confirm(records, matrices, shape, min_views=3, fraction=.6, min_motion=8.):
     """Require recurring sensor coordinates and scene displacement among actual hits."""
     if len(records) != len(matrices) or any(np.asarray(a).shape != (3, 3) or not np.isfinite(a).all() for a in matrices):
         raise ValueError('Each defect observation requires a finite source-to-reference 3x3 matrix')
     hits = np.zeros(shape, np.uint16)
-    support = np.zeros(shape, np.uint16)
     sparse = []
-    for detected, valid in records:
-        hits += detected
-        support += valid
-        sparse.append(np.flatnonzero(detected))
-    ids = np.flatnonzero((hits >= min_views) & (hits >= fraction*support))
+    for record in records:
+        indices = record.indices if isinstance(record, DetectorObservation) else np.flatnonzero(record[0])
+        hits.flat[indices] += 1
+        sparse.append(indices)
+    ids = np.flatnonzero(hits >= min_views)
+    support = np.zeros(len(ids), np.uint16)
+    for record in records:
+        support += record.eligible_at(ids) if isinstance(record, DetectorObservation) else record[1].flat[ids]
+    keep = hits.flat[ids] >= fraction*support
+    ids, support = ids[keep], support[keep]
     coordinates = np.unravel_index(ids, shape)
     y, x = coordinates[:2]
     points = np.array([y, x, np.ones(len(ids))])
@@ -85,7 +100,7 @@ def confirm(records, matrices, shape, min_views=3, fraction=.6, min_motion=8.):
     pixels = np.column_stack([x[keep], y[keep]])
     return dict(pixels_xy=[list(point) for point in dict.fromkeys(map(tuple, pixels.tolist()))],
         samples_xyc=(np.column_stack([pixels, coordinates[2][keep]]).tolist() if len(shape) == 3 else []),
-        hits=hits.flat[ids[keep]].tolist(), eligible_views=support.flat[ids[keep]].tolist(),
+        hits=hits.flat[ids[keep]].tolist(), eligible_views=support[keep].tolist(),
         motion_px=motion[keep].tolist(), unconfirmed_motion_count=int((~keep).sum()),
         parameters=dict(min_views=min_views, min_fraction=fraction, min_scene_motion_px=min_motion,
                         phase_neighborhood='5x5 same-phase samples, center excluded', threshold_sigma=12,
@@ -191,7 +206,8 @@ def build_profile(source, review, indices, destination, mode, *, apply_policy=Tr
     if geometry.get('input_source_sha256') != [item['metadata']['source_sha256'] for item in old['inputs']]:
         raise ValueError('Defect geometry hashes do not match the original inputs')
     frames, _, masters = load_cached_run(source, old['recipe'])
-    reliable = [i for i in indices if str(i) in geometry['matrices_yx']]
+    reliable = [i for i in indices if str(i) in geometry['matrices_yx']
+                and str(i) not in geometry.get('manual_frame_overrides', {})]
     if len(reliable) < 3:
         summary = dict(count=0, applied=False, mode=mode, analyzed_indices=reliable,
             pixels_xy=[], unconfirmed_motion_count=0,
@@ -226,13 +242,13 @@ def build_profile(source, review, indices, destination, mode, *, apply_policy=Tr
             outside = (xx-cx)**2+(yy-cy)**2 > (radius+frame.metadata.get('limb_margin_px', 4)+4)**2
             valid &= outside[..., None] if values.ndim == 3 else outside
         detected, eligible = candidates(values, valid, cfa=frame.metadata['state'] == 'linear_cfa')
-        # Boolean maps stay on the external disk between frames.
+        # Sparse candidate coordinates and packed eligibility stay on disk.
         pair = []
-        for name, array in [('candidates', detected), ('eligible', eligible)]:
+        for name, array in [('candidates', np.flatnonzero(detected)), ('eligible', np.packbits(eligible, bitorder='little'))]:
             path = destination/f'{name}_{index:03d}.npy'
             np.save(path, array)
             pair.append(path)
-        return current, pair, dict(index=index, exposure_s=frame.metadata['exposure_s'],
+        return current, pair, detected.shape, dict(index=index, exposure_s=frame.metadata['exposure_s'],
             candidates=int(detected.sum()), eligible_samples=int(eligible.sum()),
             source_sha256=frame.metadata['source_sha256'])
     for index, result in zip(reliable, ordered_map(scan, reliable, workers)):
@@ -241,16 +257,16 @@ def build_profile(source, review, indices, destination, mode, *, apply_policy=Tr
                 skipped_reason='Native detector metadata required; mono/RGB exports must declare defect_grid=native_unregistered. Registered, resized or stacked images cannot establish a sensor map')
             (destination/'detection.json').write_text(json.dumps(summary, indent=2)+'\n')
             return source, summary
-        current, pair, measurement = result
+        current, pair, shape, measurement = result
         if signature is not None and current != signature:
             raise ValueError('Defect confirmation requires matching sensor, state, native grid origin/shape and gain')
         signature = current
         pair = [np.load(path, mmap_mode='r') for path in pair]
-        records.append(pair)
+        records.append(DetectorObservation(*pair, shape))
         poses.append(geometry['matrices_yx'][str(index)])
         measurements.append(measurement)
         print(f'Defect candidates frame {index}: {measurement["candidates"]}', flush=True)
-    shape = records[0][0].shape
+    shape = records[0].shape
     summary = confirm_by_exposure(records, poses, shape,
         [m['exposure_s'] for m in measurements], reliable)
     for result in [summary, summary['pooled_comparison'], *summary['exposure_groups']]:
@@ -266,12 +282,12 @@ def build_profile(source, review, indices, destination, mode, *, apply_policy=Tr
         geometry_review_sha256=hashlib.sha256(Path(review).read_bytes()).hexdigest())
     repairs = {}
     if mode == 'aesthetic' and apply_policy:
-        for index, (detected, _) in zip(reliable, records):
+        for index, record in zip(reliable, records):
             if len(shape) == 3:
-                samples = [p for p in summary['samples_xyc'] if detected[p[1], p[0], p[2]]]
+                samples = [p for p in summary['samples_xyc'] if np.ravel_multi_index((p[1], p[0], p[2]), shape) in record.indices]
                 repairs[index] = (list(map(list, dict.fromkeys(tuple(p[:2]) for p in samples))), samples)
             else:
-                repairs[index] = ([p for p in summary['pixels_xy'] if detected[p[1], p[0]]], [])
+                repairs[index] = ([p for p in summary['pixels_xy'] if np.ravel_multi_index((p[1], p[0]), shape) in record.indices], [])
     (destination/'detection.json').write_text(json.dumps(summary, indent=2)+'\n')
     from .io import write_image
     mask = np.zeros(shape[:2], np.float32)
@@ -280,15 +296,28 @@ def build_profile(source, review, indices, destination, mode, *, apply_policy=Tr
     write_image(destination/'detected_defects.fits', mask, dict(unit='mask', geometry='native detector array',
         active_area_xywh=signature[3], cfa_pattern=signature[4], sensor_id=signature[0],
         coordinate_convention='pixels_xy use zero-based array centers; sensor origin is active_area_xywh[:2]'))
-    for pair in records:
-        for array in pair:
+    for record in records:
+        for array in (record.indices, record.eligible_bits):
             path = Path(array.filename)
             array._mmap.close()
             path.unlink()
     print(f'WARNING: Confirmed {count} persistent detector defects; requested {mode} policy, apply={apply_policy}. Not a thermal-noise correction.', flush=True)
     if not count or not apply_policy:
         return source, summary
-    estimated = sum(frames[i].data.nbytes+np.prod(frames[i].data.shape[:2])*16 for i in indices)
+    estimated = 0
+    for i in indices:
+        original = frames[i]
+        native = old['inputs'][i]['metadata']
+        reusable = (str(i) not in old.get('prepared_overlays', {}) and str(i) not in old.get('lunar_margin_masks', {})
+                    and original.metadata.get('source_detector_metadata') == native
+                    and not native.get('repair_defects_xy') and not native.get('auto_defect_pixels_xy'))
+        pixels = int(np.prod(original.data.shape[:2]))
+        if reusable:
+            # Three new defect masks, compact analysis and at most three
+            # changed reliability masks; native pixel patches are sparse.
+            estimated += pixels*(4 if mode == 'aesthetic' and not repairs.get(i, ([], []))[0] else 14) + count*256
+        else:
+            estimated += original.data.nbytes + pixels*16
     if estimated*1.05 > shutil.disk_usage(destination).free:
         raise OSError(f'Insufficient external space for immutable defect-handled preparation: {format_size(estimated)} needed')
     print(f'Defect-handled preparation needs approximately {format_size(estimated)} on external storage', flush=True)
@@ -314,9 +343,16 @@ def build_profile(source, review, indices, destination, mode, *, apply_policy=Tr
             metadata['repair_defects_prequalified'] = True
         cached = CachedFrame(frame.data, metadata, frame.path, detector=True)
         folder = destination/f'prepared_{index:03d}'
-        prepared = cache_prepared(cached, masters.get('bias', [None])[0], select_dark(cached, masters.get('dark', [])), masters.get('flat', [None])[0], folder, 96)
-        counts = dict(repaired_samples=int(prepared.auxiliary['repaired'].sum()),
-            detected_samples=int(prepared.auxiliary['detected_defects'].sum()),
+        original = frames[index]
+        unchanged = (original if str(index) not in old.get('prepared_overlays', {})
+                     and str(index) not in old.get('lunar_margin_masks', {})
+                     and original.metadata.get('source_detector_metadata') == json.loads(json.dumps(frame.metadata))
+                     and not frame.metadata.get('repair_defects_xy')
+                     and not frame.metadata.get('auto_defect_pixels_xy') else None)
+        prepared = cache_prepared(cached, masters.get('bias', [None])[0], select_dark(cached, masters.get('dark', [])),
+                                  masters.get('flat', [None])[0], folder, 96, unchanged=unchanged)
+        counts = dict(repaired_samples=prepared.metadata['repaired_native_count'],
+            detected_samples=count,
             excluded_footprint_pixels=int(prepared.auxiliary['defective'].sum()))
         if mode == 'aesthetic':
             counts['qualified_samples'] = len(metadata['repair_defects_xy'])

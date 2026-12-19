@@ -7,6 +7,7 @@ from pathlib import Path
 
 from .raw import FOLDER_RAW_EXTENSIONS, RAW_EXTENSIONS
 from .performance import stage
+from .profiling import operation
 from .work_paths import JOB_DIRECTORIES, work_exclusion_root
 
 ROLES = ('light', 'bias', 'dark', 'flat', 'dark_flat')
@@ -103,6 +104,7 @@ def verify_duplicate_master_sources(report):
             print(f'WARNING: Reusing {role} master with {max(counts)} identical copies of every unique exposure; median is unchanged.', flush=True)
 
 
+@operation('Verify acquisition originals')
 def match_profile(folders, source, work):
     source = Path(source)
     report = json.loads((source/'report.json').read_text())
@@ -228,6 +230,62 @@ def run_both_folders(job_path, job):
     job_path.write_text(json.dumps(job, indent=2)+'\n')
 
 
+def rejected_frame_geometry(report, review, indices):
+    """Recover existing measured translations only, including failed cycle checks."""
+    import numpy as np
+    registration = report.get('registration', {})
+    reference = report['reference'] if 'reference' in report else review.get('reference')
+    known = {int(i): (np.asarray(matrix, dtype=float), review.get('metrics', {}).get(i, {}))
+             for i, matrix in review['matrices_yx'].items()}
+    candidates = {}
+    rejected = {item['index']: item['reason'] for item in report.get('rejected_frames', [])}
+    for key, metric in registration.get('photometric_candidates', {}).items():
+        index = int(key)
+        if 'geometrically_registered_indices' in registration and index not in registration['geometrically_registered_indices']:
+            continue
+        shift = np.asarray(metric.get('shift_dy_dx'), dtype=float)
+        if shift.shape != (2,) or not np.isfinite(shift).all():
+            continue
+        pose = np.eye(3)
+        pose[:2, 2] = shift
+        known[index] = (pose, metric)
+        if index in indices and index in rejected:
+            candidates[index] = dict(matrix_yx=pose.tolist(), metric=dict(metric))
+    factor = registration.get('auxiliary_bin')
+    if not isinstance(factor, (int, float)) or not np.isfinite(factor) or factor <= 0:
+        return candidates
+    for index in indices:
+        if index not in rejected or index in known or index in candidates:
+            continue
+        edges = []
+        for edge in registration.get('edges', []):
+            parent = edge.get('parent')
+            if edge.get('child') != index or not edge.get('accepted') or parent not in known:
+                continue
+            pose, parent_metric = known[parent]
+            shift = np.asarray(edge.get('shift_dy_dx'), dtype=float)
+            residual = edge.get('relative_residual')
+            if (pose.shape != (3, 3) or not np.isfinite(pose).all() or
+                    not np.array_equal(pose[:, :2], np.eye(3)[:, :2]) or pose[2,2] != 1 or
+                    shift.shape != (2,) or not np.isfinite(shift).all() or
+                    not isinstance(residual, (int, float)) or not np.isfinite(residual)):
+                continue
+            path = parent_metric.get('path', [reference] if parent == reference else [])
+            if not path or path[-1] != reference:
+                continue
+            composed = pose.copy()
+            composed[:2,2] += shift*factor
+            edges.append((residual, parent, composed, edge, path))
+        if edges:
+            _, parent, matrix, edge, path = min(edges, key=lambda value: (value[0], value[1]))
+            metric = dict(edge, parent=parent, path=[index, *path], shift_dy_dx=matrix[:2,2].tolist(),
+                          consistency_status='User-review candidate from measured pair; failed preparation checks')
+            if len(edges) > 1:
+                metric['cycle_disagreement_px'] = max(float(np.linalg.norm(matrix[:2,2]-candidate[2][:2,2])) for candidate in edges)
+            candidates[index] = dict(matrix_yx=matrix.tolist(), metric=metric)
+    return candidates
+
+
 def run_folders(job_path):
     from .aesthetic_pipeline import build_aesthetic_hdr
     job_path = Path(job_path)
@@ -264,16 +322,34 @@ def run_folders(job_path):
         if cache and not job.get('resume_acquisition'):
             try:
                 cached = json.loads((Path(cache)/'report.json').read_text())
-                selected, _ = match_profile(job['folders'], cache, Path(job['work']))
+                if not job.get('pick_reference'):
+                    sources = [*cached['inputs'], *(item for group in cached['calibration'].values()
+                               for master in group for item in master['sources'])]
+                    if any('source_sidecar_sha256' not in item['metadata'] for item in sources):
+                        raise ValueError('Saved preparation predates metadata sidecar verification')
+                selected, cache_audit = match_profile(job['folders'], cache, Path(job['work']))
                 if len(selected) != len(cached['inputs']):
                     raise ValueError('Different light frames')
+                if not job.get('pick_reference') and (
+                    {Path(item['path']).resolve() for items in cache_audit.values() for item in items}
+                    != {Path(item['path']).resolve() for item in sources}):
+                    raise ValueError('Different original paths or calibration copies')
                 from .streaming import load_cached_run
                 load_cached_run(Path(cache), cached['recipe'])
             except (OSError, ValueError, KeyError, TypeError) as error:
                 print(f'Preparing fresh frames. Saved preparation unavailable: {error}', flush=True)
                 cache = None
+            if cache and not job.get('pick_reference'):
+                from .decisions import ask
+                reuse = 'Reuse verified preparation'
+                if ask('The same light and calibration originals are available from a completed job. '
+                       'Reuse its calibrated frames, including the saved dark exposure and temperature decisions?',
+                       [reuse, 'Rebuild calibration and preparation'], reuse) != reuse:
+                    cache = None
         else:
             cache = None
+        if not cache and not job.get('resume_acquisition') and job.pop('reference_cache', None) is not None:
+            job_path.write_text(json.dumps(job, indent=2)+'\n')
         with stage('preparation and initial registration'):
             source, review = prepare_canon(job['folders'], job['work'], job_path.parent/'acquisition',
                                            camera_family=family,
@@ -372,12 +448,15 @@ def run_folders(job_path):
             with stage('aesthetic candidate validation'):
                 recovery = assess_candidates(Path(job['profile_source']), report, indices)
         reasons = {item['index']: item for item in report.get('rejected_frames', [])}
+        experimental = rejected_frame_geometry(report, review, indices)
         rows = []
         for i in indices:
             rejected = reasons.get(i, {})
             diagnostic = rejected.get('diagnostic', {})
             check = recovery.get(str(i), {})
-            metric = review.get('metrics', {}).get(str(i), {}) or report.get('registration', {}).get('photometric_candidates', {}).get(str(i), {})
+            metric = (review.get('metrics', {}).get(str(i), {}) or
+                      report.get('registration', {}).get('photometric_candidates', {}).get(str(i), {}) or
+                      experimental.get(i, {}).get('metric', {}))
             radiometry = diagnostic or report.get('registration', {}).get('reference_radiometry', {}).get(str(i), {})
             median_error = radiometry.get('raw_relative_error')
             regional_error = max(radiometry.get('raw_regional_relative_errors') or [], default=None)
@@ -390,6 +469,7 @@ def run_folders(job_path):
             rows.append(dict(index=i, filename=Path(report['inputs'][i]['path']).name,
                 exposure_s=report['inputs'][i]['metadata'].get('exposure_s'), reference=i == reference,
                 status='accepted' if i in accepted else 'recoverable' if check.get('qualified') else 'rejected',
+                allow_override=i in experimental and i not in accepted and not check.get('qualified'),
                 reason=reason if i in accepted else check.get("reason", reason),
                 measurements=dict(correlation=metric.get('correlation'), matched_error=check.get('matched_error'),
                     matched_regional_error=check.get('matched_regional_error'),
@@ -399,8 +479,11 @@ def run_folders(job_path):
                 row['include_recovered'] = row['status'] == 'recoverable'
         accepted = select_qualified_frames(rows)
         job['alignment_rows'] = rows
-        if recovery:
-            # Keep the original geometry immutable for scientific runs and resume.
+        manual = {str(row['index']): dict(reason=row['reason'], matrix_yx=experimental[row['index']]['matrix_yx'],
+                                         measurement=experimental[row['index']]['metric'])
+                  for row in rows if row['index'] in accepted and row['status'] == 'rejected' and row['allow_override']}
+        if recovery or manual:
+            # Keep original scientific geometry immutable. User-selected poses have their own review.
             from uuid import uuid4
             review['recovery'] = recovery
             for i in accepted:
@@ -408,8 +491,17 @@ def run_folders(job_path):
                 if record.get('qualified'):
                     review['matrices_yx'][str(i)] = record['matrix_yx']
                     review.setdefault('metrics', {})[str(i)] = report['registration']['photometric_candidates'][str(i)]
+            if manual:
+                review['manual_frame_overrides'] = manual
+                for key, record in manual.items():
+                    i = int(key)
+                    review['matrices_yx'][key] = record['matrix_yx']
+                    review.setdefault('metrics', {})[key] = dict(experimental[i]['metric'],
+                        user_decision='Include experimental frame', rejection_criteria=record['reason'])
+                    warn(f'Frame {i} included by explicit user override: {record["reason"]}. Inspect the result for alignment and radiometric artefacts.')
+                overrides = sorted({*overrides, *map(int, manual)})
             if alignment == 'conservative':
-                visual_review = job_path.parent/f'aesthetic-geometry-{uuid4().hex[:12]}.json'
+                visual_review = job_path.parent/f'frame-selection-geometry-{uuid4().hex[:12]}.json'
                 visual_review.write_text(json.dumps(review, indent=2, allow_nan=False))
                 geometry = str(visual_review)
         by_exposure = {row['exposure_s'] for row in rows if row['exposure_s']}
@@ -475,7 +567,7 @@ def run_folders(job_path):
         recipe = json.loads(json.dumps(report['recipe']))
         recipe.update(method='weighted', reference=reference)
         recipe['processing'] = dict(recipe.get('processing', {}), mode='disk',
-            cache_from=job['profile_source'], rigid_review=job['profile_review'],
+            cache_from=job['profile_source'], rigid_review=geometry,
             include_indices=accepted, rejection_policy='exclude', work_directory=str(job_path.parent/'work'),
             decision_stage='Scientific HDR')
         if job.get('lunar_margin_px') is not None:
@@ -487,6 +579,8 @@ def run_folders(job_path):
             result = run_manifest(path, job['result'])
     result['alignment_rows'] = job.get('alignment_rows', [])
     included = result['accepted_indices']
+    if review.get('manual_frame_overrides'):
+        result['manual_frame_overrides'] = {key: value for key, value in review['manual_frame_overrides'].items() if int(key) in included}
     if recovery:
         result['aesthetic_recovery'] = recovery
         result['recovered_indices'] = [i for i in included if recovery.get(str(i), {}).get('qualified')]
@@ -524,7 +618,7 @@ def run_folders(job_path):
         if not str(message).startswith('No thermal dark correction unless'):
             warn(str(message))
     if overrides:
-        warn(f'{len(overrides)} frame(s) were included by user despite AEL-style alignment criteria; '
+        warn(f'{len(overrides)} frame(s) were included by user despite preparation or visual alignment criteria; '
              'inspect coronal detail and hot-pixel handling carefully. See the geometry review for measurements.')
     if alignment == 'ael_visual':
         warn(f'AEL-style visual result uses {len(included)} of {len(indices)} selected frames. '

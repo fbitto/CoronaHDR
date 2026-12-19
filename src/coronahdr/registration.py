@@ -18,6 +18,25 @@ def valid_mask(frame):
     return masks['coverage'] & ~(masks['lunar'] | masks['saturation'] | masks['low_signal'] | masks['defective'])
 
 
+def registration_signal(frame, mask):
+    """The masked, exposure-normalized and smoothed image used by the FFT."""
+    return gaussian_filter(np.where(mask, frame.mono/frame.scale, 0), 1)
+
+
+def lag_preview(scores, coarse, shape, limit=160):
+    """Thin the measured correlation map, retaining both zero lag and its peak."""
+    zero = np.asarray(shape)-1
+    center = coarse/2
+    half = np.max(np.abs(coarse))/2 + 35
+    lower = np.maximum(-zero, np.floor(center-half).astype(int))
+    upper = np.minimum(zero, np.ceil(center+half).astype(int))
+    lag = scores[::-1, ::-1]
+    y = np.rint(np.linspace(zero[0]+lower[0], zero[0]+upper[0], min(limit, upper[0]-lower[0]+1))).astype(int)
+    x = np.rint(np.linspace(zero[1]+lower[1], zero[1]+upper[1], min(limit, upper[1]-lower[1]+1))).astype(int)
+    values = np.uint8(np.clip((lag[np.ix_(y, x)]+1)*127.5, 0, 255))
+    return dict(values=values, bounds_yx=[int(lower[0]), int(upper[0]), int(lower[1]), int(upper[1])])
+
+
 @operation('FFT translation')
 def _coarse_shift(r, m, rm, mm, preview):
     if preview is not None and r.shape == m.shape:
@@ -36,6 +55,7 @@ def _coarse_shift(r, m, rm, mm, preview):
                 radius = min(32, y, x, scores.shape[0]-1-y, scores.shape[1]-1-x)
                 if radius >= 2:
                     preview['scores'] = scores[y-radius:y+radius+1, x-radius:x+radius+1][::-1, ::-1].copy()
+                    preview['lag'] = lag_preview(scores, coarse, r.shape)
             return coarse
     return phase_cross_correlation(r, m, reference_mask=rm, moving_mask=mm, overlap_ratio=.4)[0]
 
@@ -43,8 +63,8 @@ def _coarse_shift(r, m, rm, mm, preview):
 def register(reference, moving, max_shift=24, fit_photometry=False, *, preview=None):
     rm, mm = valid_mask(reference), valid_mask(moving)
     # Only auxiliary registration images are smoothed; linear source samples stay intact.
-    r = gaussian_filter(np.where(rm, reference.mono/reference.scale, 0), 1)
-    m = gaussian_filter(np.where(mm, moving.mono/moving.scale, 0), 1)
+    r = registration_signal(reference, rm)
+    m = registration_signal(moving, mm)
     coarse = _coarse_shift(r, m, rm, mm, preview)
     if np.max(np.abs(coarse)) > max_shift:
         raise ValueError('Registration exceeds max_shift; increase the shift limit or select a closer reference')

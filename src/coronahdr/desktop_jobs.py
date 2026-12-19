@@ -251,15 +251,15 @@ def create_folder_job(folders, *, mode='aesthetic', bias_fallback=False, save_in
                save_intermediates=list(dict.fromkeys(save_intermediates)), detect_hot_pixels=detect_hot_pixels,
                lunar_margin_px=lunar_margin, output_base_name=base_name, alignment=alignment, rotation_passes=rotation_passes, highlight_recovery=highlight_recovery,
                publication='standalone_final_files_v1', output_format=output_format)
-    if pick_reference:
-        # Only reuse a detector checkpoint. Geometry, crops and selections belong to the old reference.
-        for saved_path, saved in unfinished_jobs(root.parent.parent, include_completed=True):
-            if saved.get('folders') != job['folders'] or saved.get('status') != 'completed' or saved.get('reference_cache'):
-                continue
-            cache = saved_path.parent/'acquisition'/'prepared'/'preparation'
-            if (cache/'report.json').is_file():
-                job['reference_cache'] = str(cache)
-                break
+    # Only reuse a detector checkpoint. Geometry, crops and selections belong
+    # to the old run. The worker verifies every original before offering reuse.
+    for saved_path, saved in unfinished_jobs(root.parent.parent, include_completed=True):
+        if saved.get('folders') != job['folders'] or saved.get('status') != 'completed' or saved.get('reference_cache'):
+            continue
+        cache = saved_path.parent/'acquisition'/'prepared'/'preparation'
+        if (cache/'report.json').is_file():
+            job['reference_cache'] = str(cache)
+            break
     path = root/'job.json'
     settings_path = destination/f'{base_name or "CoronaHDR"}_settings.json'
     settings = dict(format='coronahdr-folder-settings', version=1, folders=job['folders'], settings=dict(

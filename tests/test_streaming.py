@@ -317,6 +317,57 @@ def test_registration_auxiliary_binning_uses_debayerized_samples(tmp_path):
     assert aux.auxiliary['coverage'].all()
 
 
+def test_precomputed_registration_planes_match_native_reduction(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from coronahdr.model import Frame
+    from test_stage1 import metadata
+    rng = np.random.default_rng(42)
+    data = rng.normal(100, 25, (193, 191, 3))
+    data[48, 52] = np.nan
+    source = Frame(data, metadata(state='linear_rgb', white_level=150, lunar_disk=[60, 70, 20]), Path('prepared'))
+    cached = cache_input(source, tmp_path/'source')
+    roi = [7, 9, 161, 163]
+    directory = tmp_path/'prepared'
+    prepared = cache_prepared(cached, None, None, None, directory, 35, registration=(4, roi))
+    from coronahdr.streaming import release_pages
+    release_pages(prepared)
+    green = replace(prepared, data=prepared.data[..., 1], metadata=dict(prepared.metadata, state='linear_mono', registration_channel='green'))
+    for frame, factor, channel in [(prepared, 4, 'mean'), (green, 2, 'green'), (green, 4, 'green')]:
+        path = directory/f'registration-{channel}-{factor}-v1.npz'
+        assert path.is_file()
+        with monkeypatch.context() as patch:
+            patch.setattr('coronahdr.streaming.slice_input', lambda *args: pytest.fail('Registration did not use the prepared plane'))
+            result = registration_auxiliary(frame, factor, roi)
+        path.unlink()
+        direct = registration_auxiliary(frame, factor, roi)
+        np.testing.assert_array_equal(result.data, direct.data)
+        for key in result.auxiliary:
+            np.testing.assert_array_equal(result.auxiliary[key], direct.auxiliary[key])
+
+
+def test_precomputed_matching_image_matches_direct_reduction(tmp_path):
+    from coronahdr.recovery import analysis_image
+    from coronahdr.model import Frame
+    from test_stage1 import metadata
+    rng = np.random.default_rng(42)
+    data = rng.normal(100, 25, (193, 139, 3))
+    data[48, 52] = np.nan
+    source = Frame(data, metadata(state='linear_rgb', white_level=150, lunar_disk=[60, 70, 20]), Path('prepared'))
+    cached = cache_input(source, tmp_path/'source')
+    prepared = cache_prepared(cached, None, None, None, tmp_path/'prepared', 35)
+    for array in (prepared.data, *prepared.auxiliary.values()):
+        array.flush()
+    from coronahdr.streaming import release_pages
+    release_pages(prepared)
+    image, usable = analysis_image(prepared)
+    cache = tmp_path/'prepared/analysis-bin8-v1.npz'
+    assert cache.is_file()
+    cache.unlink()
+    direct, direct_usable = analysis_image(prepared)
+    np.testing.assert_array_equal(image, direct)
+    np.testing.assert_array_equal(usable, direct_usable)
+
+
 def test_sky_diagnosis_keeps_samples_unchanged(tmp_path):
     import runpy
     from test_stage1 import metadata
@@ -385,6 +436,13 @@ def test_cache_reuse_checks_recipe_and_original_hashes(tmp_path):
     frames, inputs, masters = load_cached_run(tmp_path/'first', recipe)
     assert len(frames) == 4 and not masters
     assert inputs == report['inputs']
+    source = manifest.parent/recipe['frames'][0]['path']
+    sidecar = source.with_suffix(source.suffix + '.json')
+    assert not sidecar.exists()
+    sidecar.write_text('{}')
+    with pytest.raises(ValueError, match='metadata sidecar changed'):
+        load_cached_run(tmp_path/'first', recipe)
+    sidecar.unlink()
     changed = json.loads(json.dumps(recipe))
     changed['frames'][0]['overrides'] = {'exposure_s': 9.}
     with pytest.raises(ValueError, match='recipe mismatch'):
@@ -450,7 +508,7 @@ def test_shared_dark_folder_disk_and_memory_match(tmp_path):
     assert any('approximate dark correction' in step for step in actual[1].metadata['calibration_steps'])
 
 
-def test_tiled_master_records_black_level_variation_once(tmp_path, capsys):
+def test_tiled_master_records_black_level_variation_once(tmp_path, capsys, monkeypatch):
     manifest = make_cfa_scene(tmp_path/'inputs')
     recipe = json.loads(manifest.read_text())
     frames = [load_item(item, manifest.parent) for item in recipe['calibration']['dark'][:2]]
@@ -458,6 +516,7 @@ def test_tiled_master_records_black_level_variation_once(tmp_path, capsys):
     levels[2] += 1.
     frames[1].metadata['black_level'] = levels
     expected = build_master(frames, 'dark')
+    monkeypatch.setattr('coronahdr.performance.workers_for', lambda *args, **kwargs: 3)
     capsys.readouterr()
     cached = [cache_input(frame, tmp_path/f'input_{i}') for i, frame in enumerate(frames)]
     actual = tiled_master(cached, 'dark', tmp_path, 35)
@@ -465,3 +524,51 @@ def test_tiled_master_records_black_level_variation_once(tmp_path, capsys):
     assert actual.metadata['master_black_level_variation'] == expected.metadata['master_black_level_variation']
     assert actual.metadata['black_level'] == expected.metadata['black_level']
     assert capsys.readouterr().out.count('Accepted dark master black-level variation') == 1
+
+
+def test_parallel_translation_paths_and_radiometry_match_serial():
+    from scipy.ndimage import gaussian_filter
+    from coronahdr.model import Frame
+    from coronahdr.registration_graph import qualify_radiometry
+    from test_stage1 import metadata
+    rng = np.random.default_rng(42)
+    texture = gaussian_filter(rng.uniform(100, 800, (128, 160)), 1.5)
+    frames = [Frame(np.roll(texture, shift, (0, 1)), metadata(white_level=1000.), Path(str(i)))
+              for i, shift in enumerate(((0, 0), (3, -5), (-2, 4), (1, 2)))]
+    serial = solve_translations(frames, 0, 4, 100, workers=1)
+    parallel = solve_translations(frames, 0, 4, 100, workers=2)
+    assert parallel[1:] == serial[1:]
+    for i, shift in serial[0].items():
+        np.testing.assert_array_equal(parallel[0][i], shift)
+    solved, metrics, _, attempts = serial
+    one = qualify_radiometry(frames, solved, metrics, 0, 4, attempts, workers=1)
+    many = qualify_radiometry(frames, solved, metrics, 0, 4, attempts, workers=3)
+    assert many[1:] == one[1:]
+    for i, shift in one[0].items():
+        np.testing.assert_array_equal(many[0][i], shift)
+
+
+def test_scientific_manual_override_is_integrated_and_marked_experimental(tmp_path, monkeypatch):
+    from coronahdr.canon import write_translation_review
+    manifest = make_scene(tmp_path/'inputs')
+    recipe = json.loads(manifest.read_text())
+    recipe['processing'] = dict(mode='disk', tile_rows=35, registration_bin=1, canvas='reference',
+                                registration_roi_xywh=[0,0,192,192], bridges=False, geometry_photometry=False)
+    manifest.write_text(json.dumps(recipe))
+    source = tmp_path/'prepared'
+    prepared = run_manifest(manifest, source, prepare_only=True)
+    review_path = tmp_path/'geometry.json'
+    write_translation_review(prepared, recipe, review_path)
+    review = json.loads(review_path.read_text())
+    review['manual_frame_overrides'] = {'1': dict(reason='Manual test rejection', matrix_yx=review['matrices_yx']['1'])}
+    review_path.write_text(json.dumps(review))
+    monkeypatch.setattr('coronahdr.rigid.rigid_radiometry', lambda *args: dict(samples=100, raw_relative_error=.3,
+                         raw_regional_relative_errors=[.3]))
+    recipe['processing'].update(cache_from=str(source), rigid_review=str(review_path), include_indices=[0,1],
+                                rejection_policy='exclude')
+    manifest.write_text(json.dumps(recipe))
+    result = run_manifest(manifest, tmp_path/'experimental')
+    assert result['accepted_indices'] == [0,1]
+    assert '1' in result['manual_frame_overrides']
+    assert result['registration']['reference_radiometry'][1]['radiometric_gate_passed'] is False
+    assert 'Experimental' in result['output']['qualification']

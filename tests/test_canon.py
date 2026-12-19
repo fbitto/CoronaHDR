@@ -178,6 +178,38 @@ def test_fresh_nikon_folder_job_without_archived_run(tmp_path, monkeypatch):
         folders.run_folders(path)
 
 
+@pytest.mark.parametrize('reuse', [True, False])
+def test_automatic_reference_offers_verified_cache_for_repeated_folders(tmp_path, monkeypatch, reuse):
+    import hashlib
+    from coronahdr import desktop_jobs
+    from coronahdr.folder_import import run_folders
+
+    monkeypatch.setattr(desktop_jobs, '__file__', str(tmp_path/'empty-project/src/coronahdr/desktop_jobs.py'))
+    lights = tmp_path/'Lights'
+    lights.mkdir()
+    raw = lights/'light.NEF'
+    raw.write_bytes(b'original')
+    folders = {'light': lights}
+    path, saved = desktop_jobs.create_folder_job(folders, temporary=tmp_path, destination=tmp_path/'first')
+    cache = path.parent/'acquisition/prepared/preparation'
+    cache.mkdir(parents=True)
+    original = dict(path=str(raw), metadata=dict(source_sha256=hashlib.sha256(b'original').hexdigest(),
+                                                 source_sidecar_sha256=None))
+    (cache/'report.json').write_text(json.dumps(dict(inputs=[original], calibration={}, recipe={})))
+    saved['status'] = 'completed'
+    path.write_text(json.dumps(saved))
+    path, job = desktop_jobs.create_folder_job(folders, temporary=tmp_path, destination=tmp_path/'second')
+    assert job['reference_cache'] == str(cache)
+    monkeypatch.setattr('coronahdr.streaming.load_cached_run', lambda *args: None)
+    monkeypatch.setattr('coronahdr.decisions.ask', lambda message, choices, default: choices[0 if reuse else 1])
+    def prepare(*args, **kwargs):
+        assert kwargs.get('reference_cache') == (str(cache) if reuse else None)
+        raise RuntimeError('Cache decision verified')
+    monkeypatch.setattr('coronahdr.canon.prepare_canon', prepare)
+    with pytest.raises(RuntimeError, match='Cache decision verified'):
+        run_folders(path)
+
+
 def test_resume_completed_acquisition_keeps_registration(tmp_path, monkeypatch):
     import coronahdr.canon as module
     previous = tmp_path/'previous'

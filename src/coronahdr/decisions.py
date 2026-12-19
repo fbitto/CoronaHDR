@@ -32,12 +32,13 @@ def review_frames(rows):
 
 
 def select_qualified_frames(rows):
-    """Select among qualified frames without restoring rejected frames."""
+    """Select qualified frames and explicitly offered, measured rejected candidates."""
     qualified = {row['index'] for row in rows if row['status'] == 'accepted' or (row['status'] == 'recoverable' and row.get('include_recovered'))}
     required = {row['index'] for row in rows if row.get('reference')}
     if os.environ.get('CORONAHDR_INTERACTIVE') != '1':
         return [row['index'] for row in rows if row['index'] in qualified]
-    qualified.update(row['index'] for row in rows if row['status'] == 'recoverable')
+    qualified.update(row['index'] for row in rows if row['status'] == 'recoverable'
+                     or (row['status'] == 'rejected' and row.get('allow_override') is True))
     print('CORONAHDR_SELECTION_REVIEW ' + json.dumps(rows), flush=True)
     try:
         answer = json.loads(input())

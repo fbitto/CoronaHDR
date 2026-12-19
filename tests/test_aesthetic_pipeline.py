@@ -27,8 +27,8 @@ def test_geometry_cannot_silently_introduce_scale_or_nonfinite_values():
             engine.select_frames(2, 0, {'0': np.eye(3), '1': bad})
 
 
-@pytest.mark.parametrize('crop,share', [(False, False), (True, False), ('visual_preparation', False), (False, True)])
-def test_reusable_export_rebuilds_auxiliaries_and_retains_injected_structure(tmp_path, monkeypatch, crop, share):
+@pytest.mark.parametrize('crop,share,manual', [(False, False, False), (True, False, False), ('visual_preparation', False, False), (False, True, False), (False, False, True)])
+def test_reusable_export_rebuilds_auxiliaries_and_retains_injected_structure(tmp_path, monkeypatch, crop, share, manual):
     source, output = tmp_path/'source', tmp_path/'result'
     source.mkdir()
     preparation = source/'work'
@@ -38,7 +38,7 @@ def test_reusable_export_rebuilds_auxiliaries_and_retains_injected_structure(tmp
     truth[32, 32] = [-6, -4, -2]
     lunar = (y-511.5)**2+(x-511.5)**2 <= 204**2
     frames = []
-    for i, data in enumerate(((truth-20)/1.05, truth)):
+    for i, data in enumerate(((truth-20)/(.66 if manual else 1.05), truth)):
         directory = preparation/f'prepared_{i:03d}'
         directory.mkdir()
         (directory/'data.npy').touch()
@@ -64,15 +64,21 @@ def test_reusable_export_rebuilds_auxiliaries_and_retains_injected_structure(tmp
             old.pop(key)
     (source/'report.json').write_text(json.dumps(old))
     review = tmp_path/'review.json'
-    review.write_text(json.dumps(dict(input_source_sha256=['0', '1'], matrices_yx={str(i): np.eye(3).tolist() for i in range(2)},
-                                      alignment='ael_visual' if crop == 'visual_preparation' else 'reviewed')))
+    geometry = dict(input_source_sha256=['0', '1'], matrices_yx={str(i): np.eye(3).tolist() for i in range(2)},
+                    alignment='ael_visual' if crop == 'visual_preparation' else 'reviewed')
+    if manual:
+        geometry['manual_frame_overrides'] = {'0': dict(reason='Excessive empirical gain', matrix_yx=np.eye(3).tolist())}
+    review.write_text(json.dumps(geometry))
     monkeypatch.setattr(engine, 'load_cached_run', lambda *args: (frames, old['inputs'], {}))
     temporary = tmp_path/'temporary'/'work'
     result = engine.build_aesthetic_hdr(source, review, output, feather=8, weight_sigma=0,
                                         work_directory=temporary, share_entry=share)
     assert result['recipe']['aesthetic']['share_entry'] is share
     assert not list(temporary.glob('entry_*.npy'))
-    if crop is False and not share:
+    if manual:
+        assert result['manual_frame_overrides']['0']['reason'] == 'Excessive empirical gain'
+        assert any('outside preferred range' in message for message in result['warnings'])
+    if crop is False and not share and not manual:
         def unexpected(*args, **kwargs):
             pytest.fail('A matching rerun should reuse the feather maps')
         monkeypatch.setattr(engine, 'feather_reliability', unexpected)

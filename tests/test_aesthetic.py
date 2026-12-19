@@ -199,3 +199,18 @@ def test_completed_graph_checks_later_triangles_in_native_pixels(monkeypatch):
     metric['cycle_disagreement_px'] = None
     graph['geometrically_registered_indices'].remove(3)
     assert not assess()['qualified']
+
+
+def test_rejected_frame_requires_explicit_interactive_selection(monkeypatch):
+    from coronahdr.decisions import select_qualified_frames
+    rows = [dict(index=0, status='accepted', reference=True),
+            dict(index=1, status='rejected', allow_override=True),
+            dict(index=2, status='rejected', allow_override=False)]
+    monkeypatch.delenv('CORONAHDR_INTERACTIVE', raising=False)
+    assert select_qualified_frames(rows) == [0]
+    monkeypatch.setenv('CORONAHDR_INTERACTIVE', '1')
+    monkeypatch.setattr('builtins.input', lambda: '[0, 1]')
+    assert select_qualified_frames(rows) == [0, 1]
+    monkeypatch.setattr('builtins.input', lambda: '[0, 2]')
+    with pytest.raises(ValueError, match='invalid frame selection'):
+        select_qualified_frames(rows)

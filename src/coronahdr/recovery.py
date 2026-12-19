@@ -1,15 +1,62 @@
 """Conservative recovery audits; spatial sky differences never change camera gain."""
+import json
 import numpy as np
+from pathlib import Path
+from zipfile import BadZipFile
 from scipy.ndimage import map_coordinates, binary_erosion
 from scipy.optimize import least_squares
 from .registration import register
-from .streaming import slice_input
+from .streaming import PatchedData, slice_input
+
+
+def analysis_block(data, coverage, saturation, defective, factor, scale):
+    """Reduce a whole number of native pixel blocks without truncating dark samples."""
+    oh, ow = data.shape[0]//factor, data.shape[1]//factor
+    good = coverage & ~saturation & ~defective & np.isfinite(data).all(axis=-1)
+    image = np.nan_to_num(data).reshape(oh, factor, ow, factor, 3).mean(axis=(1, 3))/scale
+    return image, good.reshape(oh, factor, ow, factor).all(axis=(1, 3))
+
+
+def cached_analysis_image(frame):
+    """Read the compact reduction only when its immutable source maps match."""
+    height, width = frame.data.shape[:2]
+    oh, ow = height//8, width//8
+    keys = ('coverage', 'saturation', 'defective')
+    # Prepared maps are immutable, and their compact analysis is generated
+    # from the same samples while each output band is still in memory.
+    native = frame.data.base if isinstance(frame.data, PatchedData) else frame.data
+    if isinstance(native, np.memmap):
+        directory = getattr(frame, 'prepared_directory', None) or Path(native.filename).parent
+        cache = directory/'analysis-bin8-v1.npz'
+        try:
+            shared = json.loads((directory/'shared-maps.json').read_text()) if (directory/'shared-maps.json').is_file() else []
+            base_directory = Path(native.filename).parent
+            arrays = (native, *(frame.auxiliary.get(key) for key in keys))
+            paths = [base_directory/'data.npy', *( (base_directory if key in shared else directory)/f'{key}.npy' for key in keys)]
+            stamp = cache.stat().st_mtime_ns
+            patch_matches = (not isinstance(frame.data, PatchedData)
+                             or (directory/'data-patches-v1.npz').stat().st_mtime_ns <= stamp)
+            if patch_matches and all(isinstance(a, np.memmap) and Path(a.filename) == path
+                                     and path.stat().st_mtime_ns <= stamp for a, path in zip(arrays, paths)):
+                with np.load(cache, allow_pickle=False) as saved:
+                    image, usable = saved['image'], saved['usable']
+                    if (image.shape == (oh, ow, 3) and image.dtype == np.float64 and usable.shape == (oh, ow)
+                            and usable.dtype == np.bool_ and saved['scale'].item() == frame.scale):
+                        return image, usable
+        except (OSError, ValueError, KeyError, EOFError, BadZipFile):
+            pass
+    return None
 
 
 def analysis_image(frame, factor=8):
     """Unbiased RGB area means: low/negative sky samples must not be truncated."""
+    if factor == 8:
+        cached = cached_analysis_image(frame)
+        if cached is not None:
+            return cached
     height, width = frame.data.shape[:2]
     oh, ow = height//factor, width//factor
+    keys = ('coverage', 'saturation', 'defective')
     image = np.empty((oh, ow, 3))
     usable = np.zeros((oh, ow), bool)
     for row in range(0, oh, 16):
@@ -18,7 +65,6 @@ def analysis_image(frame, factor=8):
         size = max(32, count*factor)
         lo = min(start, height-size)
         section = slice(start-lo, start-lo+count*factor)
-        keys = ('coverage', 'saturation', 'defective')
         if all(key in getattr(frame, 'auxiliary', {}) for key in keys):
             # Prepared masks already override detector thresholds in Frame.masks.
             region = np.s_[lo:lo+size, :ow*factor]
@@ -30,10 +76,8 @@ def analysis_image(frame, factor=8):
             masks = tile.masks()
         if data.ndim != 3 or data.shape[-1] != 3:
             raise ValueError('Sky recovery currently requires explicit linear RGB')
-        good = masks['coverage'] & ~masks['saturation'] & ~masks['defective']
-        good = good[section, :ow*factor] & np.isfinite(data).all(axis=-1)
-        image[row:row+count] = np.nan_to_num(data).reshape(count, factor, ow, factor, 3).mean(axis=(1, 3))/frame.scale
-        usable[row:row+count] = good.reshape(count, factor, ow, factor).all(axis=(1, 3))
+        image[row:row+count], usable[row:row+count] = analysis_block(
+            data, *(masks[key][section, :ow*factor] for key in keys), factor, frame.scale)
     return image, usable
 
 

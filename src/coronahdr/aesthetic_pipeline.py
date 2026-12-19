@@ -73,7 +73,7 @@ def recovery_errors(reference, corrected, mask, *, center_yx=None):
 
 
 @operation('Match radiometry')
-def match_frame(frames, i, pose, ref, reference, reference_mask, *, validate=False):
+def match_frame(frames, i, pose, ref, reference, reference_mask, *, validate=False, allow_unqualified_gain=False):
     image, mask = matching_image(frames[i], i)
     h, w = frames[i].data.shape[:2]
     low = lower_matrix(pose, 8, [0, 0, w, h])
@@ -87,11 +87,13 @@ def match_frame(frames, i, pose, ref, reference, reference_mask, *, validate=Fal
         good &= (r > 1.5) & (r < 4)
     reference, aligned, good = mean4(reference), mean4(aligned), mean4(good.astype(float)) == 1
     gain, fit = fit_green_gain(reference, aligned, good)
-    if not .7 <= gain <= 1.4:
+    if not .7 <= gain <= 1.4 and not allow_unqualified_gain:
         raise ValueError(f'Excessive empirical gain in input {i}: {gain}')
     corrected, plane = fit_empirical_match(reference, aligned*gain, good, 'plane')
     params = np.column_stack([np.full(3, gain), np.asarray(plane['parameters'])])
     diagnostic = dict(green_gain_fit=fit, shared_gain_source='green channel', plane_fit=plane)
+    if allow_unqualified_gain and not .7 <= gain <= 1.4:
+        diagnostic['gain_warning'] = f'User accepted empirical gain {gain:.6g} outside preferred range 0.7–1.4'
     if validate:
         # A bin32 sample at (y, x) represents native center (32*y+15.5, 32*x+15.5).
         ref_x, ref_y, _ = frames[ref].metadata['lunar_disk']
@@ -208,6 +210,26 @@ def build_aesthetic_hdr(source, review_path, output, *, indices=None, feather=19
         raise ValueError('Aesthetic export requires an existing disk-backed prepared cache')
     frames, _, _ = load_cached_run(source, old['recipe'])
     poses = {i: np.linalg.inv(review['matrices_yx'][str(reference_index)])@np.asarray(review['matrices_yx'][str(i)]) for i in selected}
+    manual = review.get('manual_frame_overrides', {})
+    def user_match(i, frame_set, pose, reference, mask, recovered):
+        if str(i) not in manual:
+            p, diagnostic = match_frame(frame_set, i, pose, reference_index, reference, mask, validate=recovered)
+            if recovered and not passes_recovery(diagnostic):
+                raise ValueError(f'Frame {i} no longer passes post-matching checks')
+            return p, diagnostic
+        try:
+            p, diagnostic = match_frame(frame_set, i, pose, reference_index, reference, mask,
+                                        allow_unqualified_gain=True)
+        except (ValueError, np.linalg.LinAlgError) as error:
+            p = np.array([[1., 0, 0, 0]]*3)
+            diagnostic = dict(user_override=True, matching_fallback=str(error),
+                              interpretation='Unadjusted exposure-normalized camera response used')
+            print(f'WARNING: Frame {i} empirical matching failed: {error}; using original relative response by user override.', flush=True)
+        diagnostic['user_override'] = True
+        if diagnostic.get('gain_warning'):
+            print(f'WARNING: Frame {i}: {diagnostic["gain_warning"]}', flush=True)
+        return p, diagnostic
+
     with stage('aesthetic matching'):
         reference, reference_mask = matching_image(frames[reference_index], reference_index)
         domain = [reference.shape[0]//4*32, reference.shape[1]//4*32]
@@ -218,13 +240,12 @@ def build_aesthetic_hdr(source, review_path, output, *, indices=None, feather=19
                 diagnostic = dict(reference=True)
             else:
                 recovered = review.get('recovery', {}).get(str(i), {}).get('qualified', False)
-                p, diagnostic = match_frame(frames, i, poses[i], reference_index, reference, reference_mask,
-                                            validate=recovered)
-                if recovered and not passes_recovery(diagnostic):
-                    raise ValueError(f'Frame {i} no longer passes post-matching checks')
+                p, diagnostic = user_match(i, frames, poses[i], reference, reference_mask, recovered)
             return p, diagnostic
 
-        workers = workers_for('matching', len(selected), 512 << 20)
+        # Older preparations may need a full sequential image read per match.
+        # Limit concurrent readers of the external work volume.
+        workers = workers_for('matching', len(selected), 512 << 20, cap=4)
         for n, (i, (p, diagnostic)) in enumerate(zip(selected, ordered_map(match, selected, workers)), 1):
             params.append(p)
             diagnostics.append(dict(input_index=i, parameters=p.tolist(), fit=diagnostic))
@@ -285,10 +306,7 @@ def build_aesthetic_hdr(source, review_path, output, *, indices=None, feather=19
                 i = change['index']
                 n = selected.index(i)
                 recovered = review.get('recovery', {}).get(str(i), {}).get('qualified', False)
-                params[n], diagnostic = match_frame(by_index, i, poses[i], reference_index,
-                    reference, reference_mask, validate=recovered)
-                if recovered and not passes_recovery(diagnostic):
-                    raise ValueError(f'Frame {i} failed matching after coverage rollback')
+                params[n], diagnostic = user_match(i, by_index, poses[i], reference, reference_mask, recovered)
                 diagnostics[n] = dict(input_index=i, parameters=params[n].tolist(), fit=diagnostic)
                 print(f'Frame {i}: restored previous geometry for limb coverage', flush=True)
             del reference, reference_mask
@@ -324,7 +342,7 @@ def build_aesthetic_hdr(source, review_path, output, *, indices=None, feather=19
         yy = np.arange(start, end)[:, None]+origin[0]
         xx = np.arange(shape[1])[None, :]+origin[1]
         return apply_match(values, params[index], yy, xx, domain)
-    rows = integration_rows(shape[1], 96)
+    rows = integration_rows(shape[1], 384)
     if use_entry:
         # Budget roughly 128 MiB at 128 bytes per sample for sorting shares.
         rows = min(rows, max(1, (128 << 20) // (128 * len(chosen) * shape[1])))
@@ -368,6 +386,16 @@ def build_aesthetic_hdr(source, review_path, output, *, indices=None, feather=19
                   auxiliary_provenance='Rebuilt from source-hash-verified prepared RGB; factor8 means, factor32 matching',
                   python='3.14.8', executable=sys.executable,
                   versions={name: version(name) for name in ('coronahdr', 'numpy', 'scipy', 'scikit-image', 'astropy', 'tifffile', 'rawpy')})
+    if manual:
+        result['manual_frame_overrides'] = {key: value for key, value in manual.items() if int(key) in selected}
+        if result['manual_frame_overrides']:
+            result['warnings'].append('User included rejected frames using measured experimental geometry or radiometric overrides; inspect the result for artefacts.')
+            for diagnostic in diagnostics:
+                fit = diagnostic['fit']
+                if 'matching_fallback' in fit:
+                    result['warnings'].append(f'Frame {diagnostic["input_index"]} used original relative response after empirical matching failed: {fit["matching_fallback"]}')
+                elif 'gain_warning' in fit:
+                    result['warnings'].append(f'Frame {diagnostic["input_index"]}: {fit["gain_warning"]}')
     if limb_audit is not None:
         result['limb_coverage'] = limb_audit
         if limb_audit['remaining_new_enclosed_pixels']:

@@ -185,6 +185,8 @@ During fresh conservative registration the main image viewport shows each solved
 
 Use **Pause** or drag the slider to inspect a shift. Select an earlier pair to stop following incoming matches, then enable **Follow latest** to resume. **Refined** gives the pair shift in native X, Y pixels, positive right and down. **Total** includes the other frames on the path to the reference. These matches precede final frame selection and radiometric checks.
 
+The middle panels show the two centered FFT magnitude heatmaps using one logarithmic scale, the cross-spectrum phase in consecutive central frequency bins, and the measured masked correlation map. The arrow from zero lag to the peak gives the coarse displacement: FFT grid coordinates multiplied by the bin size give native ΔX and ΔY. The phase panel is diagnostic; registration uses the measured masked correlation. Older replay records retain the original two-panel view.
+
 The HDR replaces the replay in the same viewport when ready. **Show alignment replay** returns to the pairs. To replay a retained job later, choose **More → Replay saved frame alignment…** and select its `alignment` directory beside `job.json`. These small diagnostics are kept in temporary storage. Reusing saved geometry or running the separate AEL rotation solver does not generate a new conservative FFT replay.
 
 ### Offline alignment reports
@@ -218,7 +220,7 @@ The status bar names the current step. If it says **Waiting for…**, check for 
 
 ### Review frame alignment
 
-**Use the checkboxes in the first column.** Highlighting a row does not change inclusion. Hover over a cell to read its full value and explanation. The reference defines the coordinates for alignment. Automatic preparation chooses a frame near the middle of the exposure sequence sorted by shutter time. The reference stays fixed. For a multi-frame conservative stack, retain at least two qualified frames including the reference. **OK** submits your choices. **Cancel** stops this attempt.
+**Use the checkboxes in the first column.** Highlighting a row does not change inclusion. Hover over a cell to read its full value and explanation. The reference defines the coordinates for alignment. Automatic preparation chooses a frame near the middle of the exposure sequence sorted by shutter time. The reference stays fixed. For a multi-frame stack, retain at least two selected frames with measured alignment, including the reference. **OK** submits your choices. **Cancel** stops this attempt.
 
 #### Frame selection before rotation
 
@@ -226,7 +228,7 @@ The status bar names the current step. If it says **Waiting for…**, check for 
 |---|---|---|
 | **Accepted** | Checked | Passed preparation. Clear the box to omit a suspect non-reference frame. Check for haze, smear or a sudden brightness change before doing so. |
 | **Recoverable** | Checked for visual rotation, unchecked for shift-only alignment | A frame failed the original brightness check but passed additional geometry and brightness tests. It can contribute to the aesthetic stack only. |
-| **Rejected** | Unavailable | No qualified solution for this run. Read **Criteria or reason**. A failed geometry fit cannot be rescued by brightness matching. |
+| **Rejected** | Unchecked if measured geometry exists; otherwise unavailable | A preparation check failed. A frame with a measured candidate translation may be selected after an explicit warning. User overrides are marked in the alignment report. Scientific output with manual overrides is experimental. |
 
 **File** identifies the original. **Exposure** shows the nearest nominal shutter speed. Compare similar exposures before dropping the only frame in a bracket. **Correlation** measures the registration fit. A high correlation alone cannot establish compatible brightness. A dash means no valid measurement was available.
 
@@ -236,7 +238,7 @@ The status bar names the current step. If it says **Waiting for…**, check for 
 
 **Off-center eclipses.** CoronaHDR centers the four quadrants on the Moon in the reference frame when its center is available. In the Canon test, dividing the image at the sensor midpoint left too little corona in some quadrants to judge the match. Centering the check on the Moon lets the app evaluate all four sides of the corona with the same error limits.
 
-> **Worked example.** Suppose a frame shows 23% median and 25% regional error. Its reason says `Passed held-out aesthetic checks (matched 5.0%, worst region 8.0%)`. The 23% and 25% describe the original mismatch. The 5% and 8% describe the corrected comparison. If the row is **Recoverable**, you can test it in an aesthetic stack. It remains ineligible for scientific recovery.
+> **Worked example.** Suppose a frame shows 23% median and 25% regional error. Its reason says `Passed held-out aesthetic checks (matched 5.0%, worst region 8.0%)`. The 23% and 25% describe the original mismatch. The 5% and 8% describe the corrected comparison. If the row is **Recoverable**, you can test it in an aesthetic stack. It remains ineligible for automatic scientific recovery.
 
 1. Save a baseline with recoverable frames unchecked. Note its base name, margin, framing and selected shutter speeds.
 2. For a comparison, use **New stack… → Load settings…**, give the run a different base name and start a fresh job. Add one recoverable frame or a small group, preferably where you have few usable exposures. Keep other choices fixed.
@@ -320,11 +322,13 @@ Choose **More → Performance** before starting or resuming a stack. The app rem
 | **Balanced** | When using other applications. Limits parallel frame workers to half the logical cores, with a minimum of one, and budgets up to 40% of available memory for these tasks. |
 | **Maximum** | When stacking is the priority. Removes the additional concurrency caps for defect preparation and integration. Memory limits and pressure checks still apply. More workers may give little benefit on a busy drive. |
 
-Independent frame workers scale with the number of frames, logical cores and available memory. Automatic and Maximum leave one logical core free and budget up to 60% of available RAM. Balanced leaves half the logical cores free and budgets up to 40%. Detector scans have a separate, stricter memory budget of up to 25% of total RAM and 50% of available RAM (40% in Balanced). Automatic and Balanced cap defect preparation at three workers and integration at eight to limit concurrent disk access. Light preparation budgets 64 bytes per image pixel plus 256 MiB per worker, and registration inputs budget 512 MiB per worker.
+Independent frame workers scale with the number of frames, logical cores and available memory. Automatic and Maximum leave one logical core free and budget up to 60% of available RAM. Balanced leaves half the logical cores free and budgets up to 40%. Detector scans have a separate, stricter memory budget of up to 25% of total RAM and 50% of available RAM (40% in Balanced). Automatic and Balanced cap defect preparation at three workers and integration at eight to limit concurrent disk access. Light preparation budgets each worker’s disk-backed output maps, native input and row-band scratch, with a separate allowance for the serial light RAW decoder. Calibration input decoding uses up to four workers. Calibration-master bands, reference ranking, independent translation pairs and reference radiometry use bounded worker pools. Registration inputs budget 512 MiB per worker.
+
+Light preparation keeps decoded native samples in the bounded worker queue and writes compact bin8 matching images and registration planes alongside the prepared maps. Defect detection stores sparse candidate coordinates and bit-packed eligibility. When a verified original preparation is available, defect handling stores only the changed image pixels and shares unaffected masks with that preparation. The original preparation must remain available to reopen the defect profile. Integration uses memory-bounded larger row bands for more sequential storage access. Repeated folder runs can reuse a previous calibration and preparation after verifying the original files and their metadata sidecars. The desktop asks whether to reuse the saved calibration decisions or rebuild them. Older preparations without recorded sidecar checksums are rebuilt for automatic reference selection.
 
 During processing, the live panel shows the stack worker’s CPU use, resident RAM and speed. **100% CPU** means all logical cores are fully occupied; the equivalent number of fully occupied logical cores appears in parentheses. The speed switches between frames per minute, rows per second and file transfer rate. A dash means there are too few recent measurements. The panel updates once per second without requiring a profile. Memory uses binary units (1 GiB = 1,024 MiB). Compare elapsed time for the same stage and inputs when trying a different preset. Higher CPU use alone does not tell you whether the stack finished sooner.
 
-For detailed job reports, enable **More → Performance → Record performance report** before starting a stack. This choice lasts for the session. Use **Open performance report…** in the same menu to select a saved `performance.html`.
+Detailed job reports are recorded by default. To disable recording for the session, uncheck **More → Performance → Record performance report** before starting a stack. Use **Open performance report…** in the same menu to select a saved `performance.html`.
 
 The log shows elapsed time, CPU time, memory and worker counts. Divide CPU seconds by elapsed seconds to estimate average cores used. For example, 90 CPU seconds in 60 elapsed seconds means 1.5 cores on average. A stage reading large images from an external disk may spend much of its time waiting. The log's peak resident memory covers the process lifetime.
 
@@ -348,7 +352,7 @@ Run a stack as usual. Open **performance.html** in the temporary job folder afte
 
 The profiler samples roughly twice per second and checks the job folder size every five seconds. Short peaks can fall between samples. Swap and available memory cover the whole computer. Disk counters cover the process across all drives. Stage times include nested stages, and operation times add the work of concurrent threads. Adding them together double-counts work.
 
-Worker counts depend on available memory, image size and the operation. Ordered frame processing reduces concurrency under memory pressure or when swap grows rapidly. The app preserves input order when combining results.
+Worker counts depend on available memory, image size and the operation. Ordered frame processing reduces concurrency under memory pressure or when swap grows rapidly. It gradually restores workers to the original budget when pressure and swap remain stable. The app preserves input order when combining results.
 
 During integration and final export, the desktop warns after 60 seconds without a progress update. A slow drive or a long calculation can cause this. Keep the work and output drives connected. The warning clears when progress resumes. **Saving** and **Verifying** show progress for the current file. CoronaHDR computes a SHA-256 digest while copying and checks the saved file against it.
 

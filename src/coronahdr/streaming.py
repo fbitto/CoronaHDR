@@ -22,10 +22,78 @@ class CachedFrame:
     path: Path
     auxiliary: dict = field(default_factory=dict)
     detector: bool = False
+    prepared_directory: Path | None = None
 
     @property
     def scale(self):
         return self.metadata.get('relative_scale', self.metadata['exposure_s'])
+
+
+class PatchedData:
+    """Immutable prepared pixels with sparse, exact native-grid replacements."""
+
+    def __init__(self, base, indices=None, values=None):
+        self.base = base
+        self.shape, self.dtype, self.ndim = base.shape, base.dtype, base.ndim
+        self.size, self.nbytes = base.size, base.nbytes
+        self.indices = np.empty(0, np.int64) if indices is None else indices
+        self.values = np.empty((0, *base.shape[2:]), base.dtype) if values is None else values
+        if (self.indices.ndim != 1 or self.indices.dtype != np.int64
+                or self.values.shape != (len(self.indices), *base.shape[2:])
+                or self.values.dtype != base.dtype
+                or (len(self.indices) and (self.indices[0] < 0 or self.indices[-1] >= np.prod(base.shape[:2])
+                    or np.any(np.diff(self.indices) <= 0)))):
+            raise ValueError('Invalid prepared pixel patches')
+
+    def add_band(self, start, values, points, radius):
+        # Native repair changes only the selected samples. Bilinear Bayer
+        # interpolation expands their influence by one pixel in each direction.
+        width = self.shape[1]
+        end = start+len(values)
+        indices = np.unique(np.array([y*width+x for px, py in points
+            for y in range(max(start, py-radius), min(end, py+radius+1))
+            for x in range(max(0, px-radius), min(width, px+radius+1))], dtype=np.int64))
+        y, x = np.divmod(indices-start*width, width)
+        self.indices = np.concatenate((self.indices, indices))
+        self.values = np.concatenate((self.values, values[y, x]), axis=0)
+
+    def __getitem__(self, key):
+        keys = key if isinstance(key, tuple) else (key,)
+        first = keys[0]
+        if isinstance(first, (int, np.integer)):
+            row = int(first) % self.shape[0] if first < 0 else int(first)
+            if not -self.shape[0] <= first < self.shape[0]:
+                raise IndexError('Prepared pixel row is out of bounds')
+            return self[(slice(row, row+1), *keys[1:])][0]
+        if first is Ellipsis and len(keys) == 2 and self.ndim == 3 and isinstance(keys[1], (int, np.integer)):
+            plane = self.base[..., keys[1]].copy()
+            y, x = np.divmod(self.indices, self.shape[1])
+            plane[y, x] = self.values[:, keys[1]]
+            return plane
+        if not isinstance(first, slice) or first.step not in (None, 1):
+            return self[:][key]
+        start, stop, _ = first.indices(self.shape[0])
+        width = self.shape[1]
+        lo, hi = np.searchsorted(self.indices, [start*width, stop*width])
+        if lo == hi:
+            return self.base[key]
+        column = keys[1] if len(keys) > 1 else slice(None)
+        if isinstance(column, slice) and column.step in (None, 1):
+            left, right, _ = column.indices(width)
+            y, x = np.divmod(self.indices[lo:hi]-start*width, width)
+            inside = (x >= left) & (x < right)
+            if not inside.any():
+                return self.base[key]
+            block = self.base[start:stop, left:right].copy()
+            block[y[inside], x[inside]-left] = self.values[lo:hi][inside]
+            return block[(slice(None), slice(None), *keys[2:])]
+        block = self.base[start:stop].copy()
+        y, x = np.divmod(self.indices[lo:hi]-start*width, width)
+        block[y, x] = self.values[lo:hi]
+        return block[(slice(None), *keys[1:])]
+
+    def __array__(self, dtype=None, copy=None):
+        return np.asarray(self[:], dtype=dtype, copy=copy)
 
 
 def bands(height, rows):
@@ -90,16 +158,32 @@ def tiled_master(inputs, role, directory, rows, *, group_index=1, group_count=1)
     print(f'{activity} from {len(inputs)} frames', flush=True)
     print(f'{activity}: 0/{inputs[0].data.shape[0]} rows', flush=True)
     data = mapped(directory/f'{role}.npy', inputs[0].data.shape)
+    from .performance import workers_for, ordered_map
+    row_bands = list(bands(data.shape[0], rows))
+    band_samples = max(end-start for start, end in row_bands)*int(np.prod(data.shape[1:]))
+    # Each worker owns copies of its source band, median scratch and output band.
+    workers = workers_for('calibration master bands', len(row_bands),
+                          band_samples*(40*len(inputs)+32) + (64 << 20), shared=data.nbytes)
+
+    def read_bands():
+        for start, end in row_bands:
+            slices = [slice_input(frame, start, end) for frame in inputs]
+            # SensorFrame owns float64 copies, so only this thread touches the source maps.
+            for source in inputs:
+                release_pages(source)
+            yield start, end, slices
+
+    def integrate_band(item):
+        start, end, slices = item
+        tile = build_master(slices, role, log_black_level_variation=start == 0)
+        return start, end, tile
+
     first = None
     missing = 0
-    for start, end in bands(data.shape[0], rows):
-        tile = build_master([slice_input(frame, start, end) for frame in inputs], role,
-                            log_black_level_variation=first is None)
+    for start, end, tile in ordered_map(integrate_band, read_bands(), workers):
         if first is None:
             first = tile
         data[start:end] = tile.data
-        for source in inputs:
-            release_pages(source)
         missing += int((~np.isfinite(tile.data)).sum())
         print(f'{activity}: {end}/{data.shape[0]} rows', flush=True)
     metadata = dict(first.metadata, active_area_xywh=inputs[0].metadata['active_area_xywh'],
@@ -144,19 +228,133 @@ def tiled_flat(flat, bias, dark, directory, rows):
 
 
 @operation('Prepare frame')
-def cache_prepared(frame, bias, dark, flat, directory, rows):
+def cache_prepared(frame, bias, dark, flat, directory, rows, *, unchanged=None, registration=None):
     directory.mkdir()
     shape = (*frame.data.shape[:2], 3) if frame.metadata['state'] == 'linear_cfa' else frame.data.shape
-    data = mapped(directory/'data.npy', shape)
-    auxiliaries = {key: mapped(directory/f'{key}.npy', shape[:2], np.float64 if key == 'soft_weight' else bool)
+    copied = set()
+    shared = set()
+    detected_points = frame.metadata.get('auto_defect_pixels_xy', [])
+    changed_points = (frame.metadata.get('repair_defects_xy', [])
+                      if frame.metadata.get('defect_policy') == 'aesthetic' and frame.metadata.get('repair_defects_prequalified')
+                      else detected_points)
+    defect_rows = [y for _, y in changed_points]
+
+    def output_map(key, shape, dtype):
+        path = directory/f'{key}.npy'
+        original = None if unchanged is None else (
+            unchanged.data if key == 'data' else unchanged.auxiliary.get(key))
+        if isinstance(original, np.memmap):
+            if key == 'data':
+                copied.add(key)
+                return PatchedData(np.load(original.filename, mmap_mode='r'))
+            if key in ('coverage', 'lunar', 'saturation') or not changed_points:
+                shared.add(key)
+                copied.add(key)
+                return np.load(original.filename, mmap_mode='r')
+            import shutil
+            import sys
+            # APFS copy-on-write clones keep untouched rows shared with the
+            # immutable preparation. Other filesystems can bulk-copy instead.
+            if sys.platform == 'darwin':
+                import subprocess
+                cloned = subprocess.run(['/bin/cp', '-c', str(original.filename), str(path)],
+                                        capture_output=True, check=False).returncode == 0
+            else:
+                cloned = False
+            if not cloned:
+                shutil.copyfile(original.filename, path)
+            copied.add(key)
+            return np.load(path, mmap_mode='r+')
+        return mapped(path, shape, dtype)
+
+    data = output_map('data', shape, np.float64)
+    auxiliaries = {key: output_map(key, shape[:2], np.float64 if key == 'soft_weight' else bool)
                    for key in ('coverage', 'lunar', 'saturation', 'low_signal', 'defective', 'soft_weight')}
     if frame.metadata.get('auto_defect_pixels_xy'):
         auxiliaries.update({key: mapped(directory/f'{key}.npy', shape[:2], bool)
             for key in ('detected_defects', 'repaired', 'repair_footprint')})
     first_metadata = None
+    reused_bands = 0
+    analysis = None
+    reduced = 0
+    previous_analysis = None
+    if len(shape) == 3 and frame.metadata.get('lunar_disk') is not None:
+        from .recovery import analysis_block, cached_analysis_image
+        analysis = np.empty((shape[0]//8, shape[1]//8, 3))
+        usable = np.empty(analysis.shape[:2], bool)
+        if unchanged is not None and unchanged.scale == frame.scale:
+            previous_analysis = cached_analysis_image(unchanged)
+
+    registration_images = {}
+    if registration is not None:
+        factor, roi = registration
+        x, y, width, height = roi or (0, 0, shape[1], shape[0])
+        if min(x, y) >= 0 and x+width <= shape[1] and y+height <= shape[0]:
+            choices = [(factor, 'mean')]
+            if len(shape) == 3:
+                choices.extend((f, 'green') for f in sorted({2, factor}))
+            for f, channel in choices:
+                if f >= 2 and min(width, height) >= 32*f:
+                    dimensions = (height//f, width//f)
+                    registration_images[f, channel] = (np.empty(dimensions), np.empty(dimensions, bool), 0)
+
+    def reduce_registration(end):
+        for (f, channel), (image, valid, completed) in registration_images.items():
+            stop = min(image.shape[0], max(0, (end-y)//f))
+            if stop <= completed:
+                continue
+            region = np.s_[y+completed*f:y+stop*f, x:x+image.shape[1]*f]
+            source = data[region]
+            if channel == 'green':
+                source = source[..., 1]
+            finite = np.isfinite(source)
+            if source.ndim == 3:
+                finite = finite.all(axis=-1)
+                source = source.mean(axis=-1)
+            good = finite & auxiliaries['coverage'][region]
+            for key in ('lunar', 'saturation', 'low_signal', 'defective'):
+                good &= ~auxiliaries[key][region]
+            dimensions = (stop-completed, f, image.shape[1], f)
+            image[completed:stop] = np.nan_to_num(source).reshape(dimensions).mean(axis=(1, 3))
+            valid[completed:stop] = good.reshape(dimensions).all(axis=(1, 3))
+            registration_images[f, channel] = (image, valid, stop)
+
+    def reduce_analysis(end, unchanged_start=None, prepared_start=None, prepared_values=None):
+        nonlocal reduced
+        if analysis is None or end//8 == reduced:
+            return
+        stop = end//8
+        if previous_analysis is not None and unchanged_start is not None and reduced*8 >= unchanged_start:
+            analysis[reduced:stop], usable[reduced:stop] = (array[reduced:stop] for array in previous_analysis)
+        else:
+            region = np.s_[reduced*8:stop*8, :analysis.shape[1]*8]
+            samples = (prepared_values[reduced*8-prepared_start:stop*8-prepared_start, :analysis.shape[1]*8]
+                       if prepared_values is not None and reduced*8 >= prepared_start else data[region])
+            analysis[reduced:stop], usable[reduced:stop] = analysis_block(
+                samples, *(auxiliaries[key][region] for key in ('coverage', 'saturation', 'defective')),
+                8, frame.scale)
+        reduced = stop
+
     for start, end in bands(shape[0], rows):
         halo = 6 if frame.metadata.get('repair_defects_xy') else 2
         lo, hi = max(0, start-halo), min(shape[0], end+halo)
+        # A confirmed defect only changes its native sample and local demosaic
+        # footprint. An already prepared, verified clean band needs no recalibration.
+        if unchanged is not None and first_metadata is not None and not any(lo <= y < hi for y in defect_rows):
+            if 'data' not in copied:
+                data[start:end] = unchanged.data[start:end]
+            for key, target in auxiliaries.items():
+                original = unchanged.auxiliary.get(key)
+                if key not in copied:
+                    target[start:end] = original[start:end] if original is not None else False
+                if key == 'detected_defects':
+                    for px, py in detected_points:
+                        if start <= py < end:
+                            target[py, px] = True
+            reused_bands += 1
+            reduce_analysis(end, start)
+            reduce_registration(end)
+            continue
         tile = slice_input(frame, lo, hi)
         if frame.detector:
             prepared = prepare_light(tile, *[slice_input(master, lo, hi) if master else None for master in (bias, dark, flat)])
@@ -165,11 +363,16 @@ def cache_prepared(frame, bias, dark, flat, directory, rows):
         if first_metadata is None:
             first_metadata = prepared.metadata
         section = slice(start-lo, end-lo)
-        data[start:end] = prepared.data[section]
+        if isinstance(data, PatchedData):
+            data.add_band(start, prepared.data[section], changed_points, int(frame.metadata['state'] == 'linear_cfa'))
+        else:
+            data[start:end] = prepared.data[section]
         masks = prepared.masks()
         maximum = prepared.data.max(axis=-1) if prepared.data.ndim == 3 else prepared.data
         high = np.clip((prepared.metadata['white_level']-maximum)/(.2*prepared.metadata['white_level']), 0, 1)
         for key, target in auxiliaries.items():
+            if key in shared:
+                continue
             if key == 'soft_weight':
                 low = np.clip((prepared.mono-prepared.metadata['low_signal'])/(.05*(prepared.metadata['white_level']-prepared.metadata['low_signal'])), 0, 1)
                 source = prepared.auxiliary.get('high_weight', high*high*(3-2*high))*(low*low*(3-2*low))
@@ -179,6 +382,8 @@ def cache_prepared(frame, bias, dark, flat, directory, rows):
                 if source is None:
                     source = np.zeros(prepared.data.shape[:2], bool)
             target[start:end] = source[section]
+        reduce_analysis(end, prepared_start=start, prepared_values=prepared.data[section])
+        reduce_registration(end)
     metadata = dict(first_metadata, active_area_xywh=frame.metadata.get('active_area_xywh', [0, 0, shape[1], shape[0]]),
                     lunar_disk=frame.metadata['lunar_disk'], defective_pixels_xy=[])
     if frame.detector:
@@ -191,10 +396,26 @@ def cache_prepared(frame, bias, dark, flat, directory, rows):
     if 'repaired' in auxiliaries:
         metadata['repaired_defects_xy'] = np.argwhere(auxiliaries['repaired'])[:, ::-1].tolist()
         metadata['repaired_native_count'] = int(auxiliaries['repaired'].sum())
-    for array in [data, *auxiliaries.values()]:
-        array.flush()
+    if isinstance(data, PatchedData):
+        np.savez(directory/'data-patches-v1.npz', indices=data.indices, values=data.values)
+    else:
+        data.flush()
+    for key, array in auxiliaries.items():
+        if key not in shared:
+            array.flush()
+    if shared:
+        (directory/'shared-maps.json').write_text(json.dumps(sorted(shared)))
+    if analysis is not None:
+        np.savez(directory/'analysis-bin8-v1.npz', image=analysis, usable=usable, scale=frame.scale)
+    for (f, channel), (image, valid, _) in registration_images.items():
+        np.savez(directory/f'registration-{channel}-{f}-v1.npz', image=image, valid=valid, roi=[x, y, width, height])
     (directory/'metadata.json').write_text(json.dumps(metadata, indent=2))
-    return CachedFrame(data, metadata, frame.path, auxiliaries)
+    if unchanged is not None:
+        print(f'PERFORMANCE defect preparation {directory.name}: reused {reused_bands} unaffected row bands', flush=True)
+        if isinstance(data, PatchedData):
+            print(f'PERFORMANCE defect preparation {directory.name}: {len(data.indices)} patched pixels; '
+                  f'{len(shared)} shared masks/weights', flush=True)
+    return CachedFrame(data, metadata, frame.path, auxiliaries, prepared_directory=directory)
 
 
 @operation('Build registration image')
@@ -204,6 +425,35 @@ def registration_auxiliary(frame, factor, roi=None):
     if min(x, y) < 0 or min(width, height) < 32*factor or x+width > frame.data.shape[1] or y+height > frame.data.shape[0]:
         raise ValueError('Registration ROI must fit every frame and contain at least 32x32 auxiliary pixels')
     oh, ow = height//factor, width//factor
+    keys = ('coverage', 'lunar', 'saturation', 'low_signal', 'defective')
+    metadata = dict(frame.metadata, state='linear_mono', lunar_disk=None, low_signal=-1e300,
+                    white_level=1e300, active_area_xywh=[0, 0, ow, oh], defective_pixels_xy=[])
+
+    def result(image, valid):
+        return Frame(image, metadata, frame.path, dict(coverage=valid, defective=~valid,
+                     lunar=np.zeros(valid.shape, bool), saturation=np.zeros(valid.shape, bool), low_signal=np.zeros(valid.shape, bool)))
+
+    if isinstance(frame.data, np.memmap) and not frame.metadata.get('defective_pixels_xy'):
+        from zipfile import BadZipFile
+        directory = Path(frame.data.filename).parent
+        channel = frame.metadata.get('registration_channel', 'mean')
+        path = directory/f'registration-{channel}-{factor}-v1.npz'
+        try:
+            stamp = path.stat().st_mtime_ns
+            arrays = (frame.data, *(frame.auxiliary.get(key) for key in keys))
+            native = frame.data.base
+            layout = ((channel == 'mean' and not isinstance(native, np.memmap) and frame.data.flags.c_contiguous)
+                      or (channel == 'green' and isinstance(native, np.memmap) and native.ndim == 3
+                          and native.shape == (*frame.data.shape, 3) and frame.data.ctypes.data == native.ctypes.data + native.itemsize))
+            if layout and all(isinstance(a, np.memmap) and Path(a.filename) == directory/f'{key}.npy'
+                   and Path(a.filename).stat().st_mtime_ns <= stamp for a, key in zip(arrays, ('data', *keys))):
+                with np.load(path, allow_pickle=False) as saved:
+                    image, valid = saved['image'], saved['valid']
+                    if (np.array_equal(saved['roi'], [x, y, width, height]) and image.shape == (oh, ow)
+                            and image.dtype == np.float64 and valid.shape == (oh, ow) and valid.dtype == np.bool_):
+                        return result(image, valid)
+        except (OSError, ValueError, KeyError, EOFError, BadZipFile):
+            pass
     image = np.zeros((oh, ow))
     valid = np.zeros((oh, ow), bool)
     for row in range(0, oh, 32):
@@ -218,10 +468,7 @@ def registration_auxiliary(frame, factor, roi=None):
         mono = tile.mono[section, :ow*factor]
         image[row:row+count] = np.nan_to_num(mono).reshape(count, factor, ow, factor).mean(axis=(1, 3))
         valid[row:row+count] = good[section, :ow*factor].reshape(count, factor, ow, factor).all(axis=(1, 3))
-    metadata = dict(frame.metadata, state='linear_mono', lunar_disk=None, low_signal=-1e300,
-                    white_level=1e300, active_area_xywh=[0, 0, ow, oh], defective_pixels_xy=[])
-    return Frame(image, metadata, frame.path, dict(coverage=valid, defective=~valid,
-                 lunar=np.zeros(valid.shape, bool), saturation=np.zeros(valid.shape, bool), low_signal=np.zeros(valid.shape, bool)))
+    return result(image, valid)
 
 
 def output_canvas(frames, shifts, policy):
@@ -412,8 +659,9 @@ def accumulate_tiled(frames, shifts, origin, shape, output, work, rows, radiance
     pixels = (rows+31)*shape[1]
     workers = 1 if share_entry or limb_disk is not None else workers_for(
         'integration', len(frames), pixels*256, cap=8, shared=pixels*160)
+    print(f'PERFORMANCE integration band height: {rows} rows', flush=True)
     # A caller may reuse the same underlying mapping for more than one frame.
-    mappings = [id(a._mmap) for frame in frames for a in (frame.data, *frame.auxiliary.values())
+    mappings = [id(a._mmap) for frame in frames for a in (frame.data.base if isinstance(frame.data, PatchedData) else frame.data, *frame.auxiliary.values())
                 if isinstance(a, np.memmap) and a._mmap is not None]
     shared_mappings = len(set(mappings)) != len(mappings)
     counter = np.uint8 if len(frames) <= 255 else np.uint32
@@ -484,22 +732,51 @@ def accumulate_tiled(frames, shifts, origin, shape, output, work, rows, radiance
 
 
 def release_pages(frame):
-    """Reopen clean memmaps so the process does not retain every visited image page."""
+    """Release visited image pages, retaining read-only mappings when supported."""
+    import mmap
+
     def reopen(array):
         if not isinstance(array, np.memmap) or array._mmap is None:
             return array
+        if array.mode == 'r' and hasattr(array._mmap, 'madvise') and hasattr(mmap, 'MADV_DONTNEED'):
+            try:
+                # Drop the mapping's resident pages without thousands of file
+                # closes, header reads and remaps during band integration.
+                array._mmap.madvise(mmap.MADV_DONTNEED)
+                return array
+            except (OSError, ValueError):
+                pass
         path = array.filename
         if array.mode != 'r':
             array.flush()
         array._mmap.close()
         return np.load(path, mmap_mode='r')
-    frame.data = reopen(frame.data)
+    if isinstance(frame.data, PatchedData):
+        frame.data.base = reopen(frame.data.base)
+    else:
+        frame.data = reopen(frame.data)
     if isinstance(frame, CachedFrame):
         frame.auxiliary = {key: reopen(value) for key, value in frame.auxiliary.items()}
 
 
+def light_preparation_memory(frame, rows):
+    """Budget the disk-backed output maps, native input, band scratch and serial decoder."""
+    height, width = frame.data.shape[:2]
+    pixels = height*width
+    channels = 3 if frame.metadata['state'] in ('linear_cfa', 'linear_rgb') else 1
+    extra_masks = 3 if frame.metadata.get('auto_defect_pixels_xy') else 0
+    output_bytes = pixels*(8*channels + 8 + 5 + extra_masks)
+    # Halo, final-band merging, and temporary arrays from calibration and demosaic.
+    band_pixels = min(height, rows+31+12)*width
+    task_bytes = frame.data.nbytes + output_bytes + band_pixels*192 + (64 << 20)
+    # Only the owning thread decodes and caches another original at any one time.
+    shared = frame.data.size*8 + (256 << 20)
+    return task_bytes, shared
+
+
 def prepare_disk_inputs(recipe, base, work, rows):
     from .pipeline import load_item
+    from .performance import workers_for, ordered_map
     calibration = recipe.get('calibration', {})
     if set(calibration)-{'bias', 'dark', 'flat', 'dark_flat'}:
         raise ValueError('Unknown calibration role')
@@ -510,14 +787,26 @@ def prepare_disk_inputs(recipe, base, work, rows):
         inputs = []
         activity = f'Loading {role.replace("_", "-")} calibration frames'
         print(f'{activity}: 0/{len(entries)} frames', flush=True)
-        for index, item in enumerate(entries):
+        def read_calibration(pair):
+            index, item = pair
             source = load_item(item, base)
             if not isinstance(source, SensorFrame):
                 raise ValueError(f'Calibration input needs explicit role={role} detector metadata')
-            inputs.append(cache_input(source, work/f'input_{role}_{index:03d}'))
-            del source
-            release_pages(inputs[-1])
-            print(f'{activity}: {index+1}/{len(entries)} frames — {inputs[-1].path.name}', flush=True)
+            cached = cache_input(source, work/f'input_{role}_{index:03d}')
+            release_pages(cached)
+            return cached
+
+        if not entries:
+            raise ValueError(f'Empty {role} calibration list')
+        first = read_calibration((0, entries[0]))
+        inputs.append(first)
+        print(f'{activity}: 1/{len(entries)} frames — {first.path.name}', flush=True)
+        # Native decoder buffers, float64 conversion and disk-backed source
+        # storage must all fit, with a limited number of external disk writers.
+        workers = workers_for('calibration inputs', len(entries)-1, first.data.size*32 + (128 << 20), cap=4)
+        for index, cached in enumerate(ordered_map(read_calibration, enumerate(entries[1:], 1), workers), 2):
+            inputs.append(cached)
+            print(f'{activity}: {index}/{len(entries)} frames — {cached.path.name}', flush=True)
         groups = {}
         for frame in inputs:
             key = dark_group_key(frame) if role in ('dark', 'dark_flat') else None
@@ -550,7 +839,12 @@ def prepare_disk_inputs(recipe, base, work, rows):
         if calibration and not isinstance(source, SensorFrame):
             source = SensorFrame(source.data, dict(source.metadata, role='light'), source.path)
         original_inputs.append(dict(path=str(source.path), metadata=source.metadata))
-        return index, cache_input(source, work/f'input_light_{index:03d}')
+        # The bounded worker queue owns decoded lights until preparation finishes.
+        # Unlike calibration exposures, these native samples are consumed once.
+        dtype = np.dtype(source.metadata.get('source_dtype', source.data.dtype))
+        cached = CachedFrame(source.data.astype(dtype, copy=False), source.metadata,
+                             source.path, detector=isinstance(source, SensorFrame))
+        return index, cached
 
     def prepare_light_frame(pair):
         index, cached = pair
@@ -558,19 +852,22 @@ def prepare_disk_inputs(recipe, base, work, rows):
             dark = select_dark(cached, masters.get('dark', []))
         else:
             dark = None
-        prepared = cache_prepared(cached, bias, dark, flat, work/f'prepared_{index:03d}', rows)
+        options = recipe.get('processing', {})
+        registration = (options.get('registration_bin', 4), options.get('registration_roi_xywh'))
+        prepared = cache_prepared(cached, bias, dark, flat, work/f'prepared_{index:03d}', rows, registration=registration)
         release_pages(prepared)
         return prepared
 
     # Keep decoder cache access on its owning thread. The calibration maps are
     # read-only and must stay open until every band worker has finished.
-    from .performance import workers_for, ordered_map
     print(f'Preparing light frames: 0/{len(recipe["frames"])} frames', flush=True)
     lights = (read_light(i, item) for i, item in enumerate(recipe['frames']))
     first = next(lights)
-    pixels = int(np.prod(first[1].data.shape[:2]))
-    task_bytes = pixels*64 + (256 << 20)
-    workers = workers_for('light preparation', len(recipe['frames']), task_bytes)
+    task_bytes, decoder_bytes = light_preparation_memory(first[1], rows)
+    # Up to two reduced factor-2 planes and their validity maps, plus the
+    # registration/verification planes at the configured coarser scale.
+    task_bytes += int(np.prod(first[1].data.shape[:2]))*5
+    workers = workers_for('light preparation', len(recipe['frames']), task_bytes, shared=decoder_bytes)
     from itertools import chain
     inputs = chain([first], lights)
     del first
@@ -697,9 +994,11 @@ def run_disk_manifest(recipe, base, output, *, prepare_only=False):
         local_reference = requested.index(reference)
         from .alignment_preview import make_publisher
         preview = make_publisher(auxiliaries, requested, factor)
+        pair_workers = workers_for('translation pairs', 2 if options.get('bridges', True) else 1,
+                                   auxiliaries[reference].data.size*512 + (64 << 20))
         local_solved, local_metrics, local_rejected, attempts = solve_translations([auxiliaries[i] for i in requested], local_reference, factor,
             recipe.get('max_shift', 24), options.get('bridges', True), options.get('cycle_tolerance_px', .5), options.get('geometry_photometry', True),
-            preview=preview)
+            preview=preview, workers=pair_workers)
         from .decisions import ask
         if any('exceeds max_shift' in item['reason'] for item in local_rejected):
             wider = max(recipe.get('max_shift', 24), max(auxiliaries[reference].data.shape[:2])*factor)
@@ -710,7 +1009,7 @@ def run_disk_manifest(recipe, base, output, *, prepare_only=False):
                 local_solved, local_metrics, local_rejected, attempts = solve_translations(
                     [auxiliaries[i] for i in requested], local_reference, factor, wider,
                     options.get('bridges', True), options.get('cycle_tolerance_px', .5), options.get('geometry_photometry', True),
-                    preview=preview)
+                    preview=preview, workers=pair_workers)
                 recipe['max_shift'] = wider
                 (output/'recipe.json').write_text(json.dumps(recipe, indent=2))
         solved = {requested[i]:shift for i,shift in local_solved.items()}
@@ -724,19 +1023,31 @@ def run_disk_manifest(recipe, base, output, *, prepare_only=False):
         for edge in attempts:
             edge['parent'], edge['child'] = requested[edge['parent']], requested[edge['child']]
     geometrically_solved = dict(solved)
+    manual_overrides = {}
     if rigid_mode:
         from .rigid import rigid_radiometry,lower_matrix
         reference_checks={};photometric_rejections=[];qualified={reference:solved[reference]}
+        manual_overrides = {key: value for key, value in rigid_audit.get('manual_frame_overrides', {}).items()
+                            if int(key) in solved and int(key) != reference}
         for i,a in solved.items():
             if i==reference:continue
             check=rigid_radiometry(auxiliaries[reference],auxiliaries[i],lower_matrix(a,factor,options['registration_roi_xywh']))
             reference_checks[i]=check
-            if check.get('samples',0)>=64 and check.get('raw_relative_error',1)<=.15 and max(check.get('raw_regional_relative_errors',[1]),default=1)<=.2:
+            passed = (check.get('samples',0)>=64 and check.get('raw_relative_error',1)<=.15
+                      and max(check.get('raw_regional_relative_errors',[1]),default=1)<=.2)
+            if str(i) in manual_overrides:
+                check.update(user_override=True, radiometric_gate_passed=passed)
+                qualified[i]=a
+                print(f'WARNING: Frame {i} included by explicit experimental override; radiometric gate passed={passed}', flush=True)
+            elif passed:
                 qualified[i]=a
             else:photometric_rejections.append(dict(index=i,reason='Rigid reference-level radiometric disagreement',diagnostic=check))
         solved=qualified
     else:
-        solved, photometric_rejections, reference_checks = qualify_radiometry(auxiliaries, solved, metrics, reference, factor, attempts)
+        radiometry_workers = workers_for('reference radiometry', max(1, len(solved)-1),
+                                         auxiliaries[reference].data.size*80 + (64 << 20))
+        solved, photometric_rejections, reference_checks = qualify_radiometry(
+            auxiliaries, solved, metrics, reference, factor, attempts, workers=radiometry_workers)
     rejected.extend(photometric_rejections)
     for item in rejected:
         if prepare_only and item['reason'] == 'Reference-level radiometric disagreement':
@@ -748,6 +1059,8 @@ def run_disk_manifest(recipe, base, output, *, prepare_only=False):
         roi_xywh=options.get('registration_roi_xywh'), master_normalization_applied=False,
         geometry_photometry=options.get('geometry_photometry', True), reference_radiometry=reference_checks,
         geometrically_registered_indices=sorted(geometrically_solved), accepted_indices=sorted(solved))
+    if manual_overrides:
+        registration['manual_frame_overrides'] = manual_overrides
     if prepare_only:
         registration['photometric_candidates'] = {str(item['index']): metrics[item['index']] for item in photometric_rejections}
     (output/'registration.json').write_text(json.dumps(registration, indent=2, allow_nan=False))
@@ -792,6 +1105,8 @@ def run_disk_manifest(recipe, base, output, *, prepare_only=False):
     metadata = dict(reference=reference, state=ref.metadata['state'], scale='relative camera response per second; no normalization',
         missing='NaN; support=0', channel_order='RGB' if ref.data.ndim == 3 else 'mono',
         canvas=policy, origin_reference_yx=list(origin), shape_yx=list(shape))
+    if manual_overrides:
+        metadata['qualification'] = 'Experimental weighted HDR; user included frames that failed preparation checks'
     if not prepare_only:
         with stage('weighted master export'):
             for extension in ('fits', 'tiff'):
@@ -803,7 +1118,7 @@ def run_disk_manifest(recipe, base, output, *, prepare_only=False):
             write_image(cal_folder/f'{role}_{index:03d}.fits', calibration_master.data,
                         dict(calibration_master.metadata, unit='1' if role == 'flat' else 'detector response'))
     report = dict(preparation_directory=str(preparation_directory), recipe=recipe, inputs=original_inputs, reference=reference, requested_indices=requested, not_requested_indices=sorted(set(range(len(frames)))-set(requested)), accepted_indices=accepted,
-        rejected_frames=rejected, transformations=[dict(index=i, **metrics[i]) for i in accepted],
+        rejected_frames=rejected, transformations=[dict(metrics[i], index=i) for i in accepted],
         registration=registration, output=metadata, python=platform.python_version(),
         versions={name: importlib.metadata.version(name) for name in
                   ('coronahdr', 'numpy', 'scipy', 'scikit-image', 'astropy', 'tifffile', 'rawpy')},
@@ -821,6 +1136,9 @@ def run_disk_manifest(recipe, base, output, *, prepare_only=False):
                   'Frames without reliable paths are explicitly excluded only under rejection_policy=exclude',
                   'Single-path transformations lack an independent cycle check; see per-frame consistency status',
                   'No thermal dark correction unless explicitly supplied; bias is pedestal correction only'])
+    if manual_overrides:
+        report['manual_frame_overrides'] = manual_overrides
+        report['warnings'].append('Experimental weighted HDR includes user-overridden frames that failed preparation checks; strict scientific qualification does not apply.')
     if options.get('lunar_margin_px') is not None:
         report['output']['lunar_margin_px'] = options['lunar_margin_px']
         report['lunar_margin_masks'] = lunar_masks
@@ -837,6 +1155,7 @@ def run_disk_manifest(recipe, base, output, *, prepare_only=False):
     return report
 
 
+@operation('Verify and open prepared cache')
 def load_cached_run(previous, recipe):
     """Reuse only a completed matching preparation; recheck every original hash."""
     import hashlib
@@ -852,21 +1171,37 @@ def load_cached_run(previous, recipe):
         with Path(name).open('rb') as stream:
             if hashlib.file_digest(stream, 'sha256').hexdigest() != metadata['source_sha256']:
                 raise ValueError(f'Original hash changed; cached preparation is invalid: {name}')
+        if 'source_sidecar_sha256' in metadata:
+            path = Path(name)
+            sidecar = path.with_suffix(path.suffix + '.json')
+            digest = hashlib.sha256(sidecar.read_bytes()).hexdigest() if sidecar.exists() else None
+            if digest != metadata['source_sidecar_sha256']:
+                raise ValueError(f'Original metadata sidecar changed; cached preparation is invalid: {name}')
     preparation = Path(report.get('preparation_directory', previous/'work'))
     frames = []
     for index, item in enumerate(report['inputs']):
-        directory = Path(report.get('prepared_overlays', {}).get(str(index), preparation/f'prepared_{index:03d}'))
+        original_directory = preparation/f'prepared_{index:03d}'
+        directory = Path(report.get('prepared_overlays', {}).get(str(index), original_directory))
         metadata = json.loads((directory/'metadata.json').read_text())
-        data = np.load(directory/'data.npy', mmap_mode='r')
-        aux = {key: np.load(directory/f'{key}.npy', mmap_mode='r') for key in
-               ('coverage', 'lunar', 'saturation', 'low_signal', 'defective', 'soft_weight')}
+        keys = ('coverage', 'lunar', 'saturation', 'low_signal', 'defective', 'soft_weight')
+        shared = json.loads((directory/'shared-maps.json').read_text()) if (directory/'shared-maps.json').is_file() else []
+        if not isinstance(shared, list) or not set(shared).issubset(keys):
+            raise ValueError('Invalid shared prepared maps')
+        if (directory/'data-patches-v1.npz').is_file():
+            if directory == original_directory:
+                raise ValueError('Pixel patches require an original preparation')
+            with np.load(directory/'data-patches-v1.npz', allow_pickle=False) as patch:
+                data = PatchedData(np.load(original_directory/'data.npy', mmap_mode='r'), patch['indices'], patch['values'])
+        else:
+            data = np.load(directory/'data.npy', mmap_mode='r')
+        aux = {key: np.load((original_directory if key in shared else directory)/f'{key}.npy', mmap_mode='r') for key in keys}
         if str(index) in report.get('lunar_margin_masks', {}):
             aux['lunar'] = np.load(report['lunar_margin_masks'][str(index)], mmap_mode='r')
         aux.update({key: np.load(directory/f'{key}.npy', mmap_mode='r') for key in
                     ('detected_defects', 'repaired', 'repair_footprint') if (directory/f'{key}.npy').exists()})
         if any(array.shape != data.shape[:2] for array in aux.values()) or data.dtype != np.float64:
             raise ValueError('Cached prepared shape/dtype mismatch')
-        frames.append(CachedFrame(data, metadata, Path(item['path']), aux))
+        frames.append(CachedFrame(data, metadata, Path(item['path']), aux, prepared_directory=directory))
     masters = {}
     for role, group in report['calibration'].items():
         masters[role] = []

@@ -57,8 +57,11 @@ def read_frame(path, overrides=None):
     else:
         raise ValueError(f'{path}: accepts TIFF, FITS, and experimental Bayer RAW; XISF is pending')
     sidecar = path.with_suffix(path.suffix + '.json')
+    sidecar_hash = None
     if sidecar.exists():
-        declared = json.loads(sidecar.read_text())
+        sidecar_bytes = sidecar.read_bytes()
+        sidecar_hash = hashlib.sha256(sidecar_bytes).hexdigest()
+        declared = json.loads(sidecar_bytes)
         conflicts = [k for k in declared if k in metadata and metadata[k] != declared[k]]
         unresolved = [k for k in conflicts if k not in overrides]
         if unresolved:
@@ -72,6 +75,7 @@ def read_frame(path, overrides=None):
     metadata['manual_overrides'] = history
     metadata['conflicts_resolved_by_overrides'] = conflicts_resolved
     metadata['source_dtype'] = str(data.dtype)
+    metadata['source_sidecar_sha256'] = sidecar_hash
     with path.open('rb') as source:
         metadata['source_sha256'] = hashlib.file_digest(source, 'sha256').hexdigest()
     if expected_hash is not None and metadata['source_sha256'] != expected_hash:

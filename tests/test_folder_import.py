@@ -499,3 +499,66 @@ def test_reuse_uniform_duplicate_master_but_reject_uneven_weighting(case, capsys
     report_path.write_text(json.dumps(report))
     with pytest.raises(ValueError, match='uneven duplicate weighting'):
         match_profile(folders, source, work)
+
+
+def test_rejected_geometry_uses_existing_measured_shifts_and_qualified_parent():
+    import numpy as np
+    from coronahdr.folder_import import rejected_frame_geometry
+    identity = np.eye(3).tolist()
+    review = dict(reference=0, matrices_yx={'0': identity}, metrics={'0': dict(path=[0])})
+    report = dict(reference=0, rejected_frames=[dict(index=i, reason='Failed check') for i in (1, 2, 3)],
+        registration=dict(auxiliary_bin=4, geometrically_registered_indices=[0, 1],
+            photometric_candidates={'1': dict(shift_dy_dx=[10., 20.], path=[1, 0])},
+            edges=[dict(parent=1, child=2, accepted=True, shift_dy_dx=[1., 2.], relative_residual=.02),
+                   dict(parent=0, child=2, accepted=True, shift_dy_dx=[4., 7.], relative_residual=.03),
+                   dict(parent=0, child=3, accepted=False, reason='No fit')]))
+    candidates = rejected_frame_geometry(report, review, [0, 1, 2, 3])
+    assert set(candidates) == {1, 2}
+    np.testing.assert_array_equal(np.array(candidates[1]['matrix_yx'])[:2,2], [10.,20.])
+    np.testing.assert_array_equal(np.array(candidates[2]['matrix_yx'])[:2,2], [14.,28.])
+    assert candidates[2]['metric']['path'] == [2, 1, 0]
+    assert review['matrices_yx'] == {'0': identity}
+
+
+def test_user_selected_rejected_frame_reaches_aesthetic_export(case, monkeypatch):
+    import numpy as np
+    from astropy.io import fits
+    from coronahdr.folder_import import run_folders
+    folders, source, work = case
+    identity = np.eye(3).tolist()
+    report = json.loads((source/'report.json').read_text())
+    report.update(reference=0, recipe=dict(reference=0), inputs=[
+        dict(path=f'{i}.NEF', metadata=dict(source_sha256=str(i), exposure_s=2**i)) for i in range(3)],
+        registration=dict(geometrically_registered_indices=[0,1,2], photometric_candidates={
+            '2': dict(shift_dy_dx=[2.,3.], path=[2,0], correlation=.99)}),
+        rejected_frames=[dict(index=2, reason='Reference-level radiometric disagreement')])
+    (source/'report.json').write_text(json.dumps(report))
+    geometry = source/'geometry.json'
+    original = dict(reference=0, matrices_yx={'0': identity, '1': identity})
+    geometry.write_text(json.dumps(original))
+    output = work/'result'; path = work/'job.json'
+    path.write_text(json.dumps(dict(folders=folders, work=str(work), result=str(output), hdr_mode='aesthetic',
+                                    profile_source=str(source), profile_review=str(geometry))))
+    monkeypatch.setattr('coronahdr.folder_import.match_profile', lambda *args: ([0, 1, 2], {}))
+    monkeypatch.setattr('coronahdr.aesthetic_pipeline.assess_candidates', lambda *args:
+                        {'2': dict(qualified=False, reason='Excessive empirical gain')})
+    def choose(rows):
+        assert rows[2]['status'] == 'rejected' and rows[2]['allow_override']
+        return [0, 1, 2]
+    monkeypatch.setattr('coronahdr.decisions.select_qualified_frames', choose)
+    def aesthetic(profile, review, output, indices, **kwargs):
+        chosen = json.loads(Path(review).read_text())
+        assert chosen['manual_frame_overrides']['2']['reason'] == 'Excessive empirical gain'
+        np.testing.assert_array_equal(np.array(chosen['matrices_yx']['2'])[:2,2],[2.,3.])
+        assert chosen['metrics']['2']['user_decision'] == 'Include experimental frame'
+        Path(output).mkdir()
+        for name in ('support','lunar','unresolved_saturation'):
+            fits.writeto(Path(output)/f'{name}.fits', np.array([[1 if name=='support' else 0]], dtype='uint8'))
+        return dict(accepted_indices=indices, warnings=[])
+    monkeypatch.setattr('coronahdr.aesthetic_pipeline.build_aesthetic_hdr', aesthetic)
+    run_folders(path)
+    assert json.loads(geometry.read_text()) == original
+    final = json.loads((output/'report.json').read_text())
+    assert final['accepted_indices'] == [0,1,2]
+    assert '2' in final['manual_frame_overrides']
+    assert any('explicit user override' in message for message in final['warnings'])

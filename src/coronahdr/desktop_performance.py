@@ -43,7 +43,7 @@ class PerformanceBar(QLabel):
         self.menu.addSeparator()
         self.record = self.menu.addAction('Record performance report')
         self.record.setCheckable(True)
-        self.record.setChecked(os.environ.get('CORONAHDR_PROFILE') == '1')
+        self.record.setChecked(os.environ.get('CORONAHDR_PROFILE', '1') == '1')
         self.record.setToolTip('Save HTML, CSV and JSON in each temporary job folder this session. Copy them before cleanup.')
         self.open_action = self.menu.addAction('Open performance report…')
         self.open_action.setToolTip('Select a performance.html report. Starts in the last recorded job folder.')

@@ -7,7 +7,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .alignment_preview import read_pair
+from .alignment_preview import frequency_images, read_pair
 from .reference_choice import png
 
 
@@ -58,12 +58,14 @@ def records(report, source, mode):
         key = str(i)
         meta = item['metadata']
         row = review.get(i, {})
-        measured = initial.get(key, {})
+        measured = initial.get(key, report.get('manual_frame_overrides', {}).get(key, {}).get('measurement', {}))
         d = report.get('rotation_refinement', {}).get(key, {})
         x,y,a,m = pose_fields(transforms.get(i,{}) if i in accepted else {}, shape)
         seed = d.get('translation_yx')
         sx,sy,_,_ = pose_fields({'matrix_yx':seed} if seed is not None else measured, shape)
         status = ('reference' if i == ref else 'recovered' if i in report.get('recovered_indices',[]) else 'accepted')
+        if i in accepted and key in report.get('manual_frame_overrides', {}):
+            status = 'overridden'
         if i not in accepted:
             status = 'rejected' if row.get('status')=='rejected' or i in rejected else 'excluded'
         rotation = d.get('status') or ('rotated' if a else 'translation' if a is not None else None)
@@ -82,6 +84,8 @@ def records(report, source, mode):
         reason = d.get('coverage_rollback') or d.get('reason') or row.get('reason') or rejected.get(i)
         if status=='rejected' and i in rejected:
             reason = rejected[i]
+        if status == 'overridden':
+            reason = 'User override: ' + report['manual_frame_overrides'][key]['reason']
         if status == 'excluded':
             reason = 'Excluded from selection'
         if status == 'recovered' and not d.get('reason') and not d.get('coverage_rollback'):
@@ -132,6 +136,11 @@ def load_pairs(root, reference):
                 continue
             pair['images'] = [png(image) for image in pair['images']]
             pair['scores'] = pair['scores'].tolist()
+            if 'frequency' in pair:
+                import cv2
+                frequency = pair['frequency']
+                pair['frequency'] = dict(bounds_yx=frequency['bounds_yx'], log_range=frequency['log_range'],
+                    images=[png(cv2.cvtColor(image, cv2.COLOR_RGB2BGR)) for image in frequency_images(frequency)])
             pairs.append(pair)
         except (OSError,ValueError,KeyError,TypeError):
             print('WARNING: Unreadable FFT pair skipped', flush=True)
@@ -168,7 +177,7 @@ def write_reports(path, elapsed):
         if category == 'reference':
             category = 'accepted'
         counts[category] = counts.get(category,0)+1
-        if row['rotation'] in ('rotated','translation','translation_fallback') and category in ('accepted','recovered'):
+        if row['rotation'] in ('rotated','translation','translation_fallback') and category in ('accepted','recovered','overridden'):
             key = 'rotated' if row['rotation']=='rotated' else 'translation only'
             counts[key] = counts.get(key,0)+1
     print('CORONAHDR_COUNTS '+json.dumps(counts), flush=True)

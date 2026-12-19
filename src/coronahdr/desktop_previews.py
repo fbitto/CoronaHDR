@@ -360,8 +360,10 @@ class HDRPreview(QWidget):
         progress.setAccessibleName('HDR preview and export activity')
         progress.setToolTip('Animates while an HDR preview or export operation is running.')
         activity_layout.addWidget(progress, 1)
+        activity_policy = self.activity.sizePolicy()
+        activity_policy.setRetainSizeWhenHidden(True)
+        self.activity.setSizePolicy(activity_policy)
         self.activity.hide()
-        layout.addWidget(self.activity)
         def section(title):
             toggle = QToolButton()
             toggle.setText(title.upper())
@@ -605,6 +607,7 @@ class HDRPreview(QWidget):
         self.notice.setWordWrap(True)
         panel_layout.addWidget(self.notice)
         layout.addWidget(self.adjustment_panel)
+        layout.addWidget(self.activity)
         label_tooltips(self)
 
     def update_activity(self):

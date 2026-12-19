@@ -303,8 +303,8 @@ def prepare_canon(folders, work, output, camera_family='Canon', *, resume_from=N
         exposure = [item['metadata']['exposure_s'] for item in checkpoint['inputs']]
         recipe['reference'] = int(np.argsort(exposure)[len(exposure)//2])
         recipe['processing']['cache_from'] = str(reference_cache)
-        recipe['processing']['choose_again'] = True
-        print('Reusing verified detector preparation for a new reference', flush=True)
+        recipe['processing']['choose_again'] = bool(pick_reference)
+        print('Reusing verified detector preparation for new registration', flush=True)
     elif previous is not None and (previous/'recipe.json').is_file():
         recipe = json.loads((previous/'recipe.json').read_text())
         if not (previous/'prepared/report.json').is_file() and not (previous/'prepared/preparation/report.json').is_file():
@@ -366,6 +366,6 @@ def write_translation_review(report, recipe, review_path):
         metrics[str(item['index'])] = item
     review = dict(input_source_sha256=[i['metadata']['source_sha256'] for i in report['inputs']],
         reference=report['reference'], matrices_yx=matrices, metrics=metrics, edges=[],
-        factor=4, roi_xywh=recipe['processing']['registration_roi_xywh'],
+        factor=recipe['processing'].get('registration_bin', 4), roi_xywh=recipe['processing']['registration_roi_xywh'],
         qualification='Automatically qualified coronal translations; no rotation fit or manual geometry review')
     review_path.write_text(json.dumps(review, indent=2)+'\n')

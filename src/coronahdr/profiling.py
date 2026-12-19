@@ -110,11 +110,12 @@ def workers(name, count):
         _active.workers[name] = count
 
 
-def backoff(function, count):
+def backoff(function, count, *, recovering=False):
     name = getattr(function, '__name__', type(function).__name__)
     if _active:
         _active.worker_changes.append(dict(time_s=time.monotonic()-_active.started, task=name, limit=count))
-    print(f'PERFORMANCE memory pressure: {name} workers={count}', flush=True)
+    status = 'memory pressure recovered' if recovering else 'memory pressure'
+    print(f'PERFORMANCE {status}: {name} workers={count}', flush=True)
 
 
 @contextmanager
